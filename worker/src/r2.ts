@@ -501,13 +501,11 @@ export async function handleListAssets(_req: Request, env: Env): Promise<Respons
 
   assets.sort((a, b) => b.uploadedAt - a.uploadedAt)
 
-  const storage = await getStorageUsage(env, assets.length)
+  const storage = storageUsageFromAssets(assets)
   return jsonResponse({ assets, storage, retentionDays: await retentionDays(env) })
 }
 
 const TOTAL_BYTES = 10 * 1024 * 1024 * 1024 // 10 GB free tier
-const STORAGE_CACHE_KEY = 'storage:usage'
-const STORAGE_CACHE_TTL = 300 // 5 minutes
 
 interface StorageUsage {
   usedBytes: number
@@ -515,43 +513,12 @@ interface StorageUsage {
   assetCount: number
 }
 
-async function getStorageUsage(env: Env, assetCount: number): Promise<StorageUsage> {
-  // Try KV cache first
-  const cached = await env.KV.get(STORAGE_CACHE_KEY)
-  if (cached) {
-    try {
-      const parsed = JSON.parse(cached) as StorageUsage
-      if (parsed.assetCount === assetCount && Number.isFinite(parsed.usedBytes)) return parsed
-    } catch {
-      // Corrupt cache, recompute
-    }
-  }
-
-  // Iterate all R2 objects and sum sizes
+// Sum the sizes already read from asset metadata instead of listing R2 and
+// writing a KV cache entry on every /r2/list call.
+function storageUsageFromAssets(assets: Array<{ size?: number }>): StorageUsage {
   let usedBytes = 0
-  let cursor: string | undefined = undefined
-  do {
-    const listed = await env.R2.list({ cursor })
-    for (const obj of listed.objects) {
-      usedBytes += obj.size
-    }
-    cursor = listed.truncated ? listed.cursor : undefined
-  } while (cursor)
-
-  const usage: StorageUsage = {
-    usedBytes,
-    totalBytes: TOTAL_BYTES,
-    assetCount,
-  }
-
-  // Cache in KV with 5-minute TTL
-  try {
-    await env.KV.put(STORAGE_CACHE_KEY, JSON.stringify(usage), { expirationTtl: STORAGE_CACHE_TTL })
-  } catch (err) {
-    console.warn('Storage cache write failed:', err)
-  }
-
-  return usage
+  for (const a of assets) if (Number.isFinite(a.size)) usedBytes += a.size as number
+  return { usedBytes, totalBytes: TOTAL_BYTES, assetCount: assets.length }
 }
 
 interface BatchDeleteBody {
