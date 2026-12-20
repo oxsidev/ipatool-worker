@@ -1,4 +1,4 @@
-// IndexedDB + Web Crypto AES-GCM + auto-generated key + PBKDF2.
+// IndexedDB + Web Crypto AES-GCM with an auto-generated key.
 //
 // Schema:
 //   db: ipatool-creds, version 2
@@ -9,19 +9,17 @@
 //       - sessions:{ assetId, ... opaque blobs ... }
 //
 // v2 change: the AES-GCM key is auto-generated and its raw bytes are stored in
-// IndexedDB so the user never needs to know a PIN. The PBKDF2 layer is kept for
-// backward-compat (verifier check) but on fresh installs we skip it entirely and
-// just store the exported key material directly.
+// IndexedDB so the user never needs to know a PIN.
 
 const DB_NAME = 'ipatool-creds'
 const DB_VERSION = 2
 const STORE_META = 'meta'
 const STORE_APPLE = 'apple'
-const PBKDF2_ITERATIONS = 600_000
 const VERIFIER_TEXT = 'ipatool-master-verifier-v1'
 
 let _key = null
 let _dbPromise = null
+let initialization
 
 function openDb() {
   if (_dbPromise) return _dbPromise
@@ -39,6 +37,9 @@ function openDb() {
     }
     req.onsuccess = () => resolve(req.result)
     req.onerror = () => reject(req.error)
+  }).catch(error => {
+    _dbPromise = null
+    throw error
   })
   return _dbPromise
 }
@@ -56,12 +57,15 @@ async function getMeta() {
   })
 }
 
-async function putMeta(meta) {
+async function putMeta(meta, initialize = false) {
   const db = await openDb()
   return new Promise((resolve, reject) => {
-    const req = txStore(db, STORE_META, 'readwrite').put({ id: 'master', ...meta })
-    req.onsuccess = () => resolve()
-    req.onerror = () => reject(req.error)
+    const tx = db.transaction(STORE_META, 'readwrite')
+    const store = tx.objectStore(STORE_META)
+    const record = { id: 'master', ...meta }
+    const request = initialize ? store.add(record) : store.put(record)
+    tx.oncomplete = () => resolve()
+    tx.onabort = () => reject(request.error || tx.error)
   })
 }
 
@@ -123,57 +127,36 @@ export function isUnlocked() {
  */
 export async function ensureInitialized() {
   if (_key) return true
+  initialization ||= initializeKey().finally(() => { initialization = null })
+  return initialization
+}
 
+async function restoreKey(meta) {
+  if (!meta?.exportedKey) throw new Error('无法读取旧版本的本地凭据密钥')
+  _key = await importKey(meta.exportedKey)
+}
+
+async function initializeKey() {
   const meta = await getMeta()
-
   if (meta) {
-    // Existing install — try to restore key from exportedKey (v2)
-    if (meta.exportedKey) {
-      try {
-        _key = await importKey(meta.exportedKey)
-        return true
-      } catch {
-        // exportedKey corrupt — fall through to legacy unlock
-      }
-    }
-
-    // Legacy v1: no exportedKey stored. We cannot recover without PIN.
-    // The only option is to clear and reinitialize (user will need to
-    // re-add Apple accounts). This should only happen once for v1→v2 upgrade.
-    await clearAllData()
-    // Fall through to create fresh
+    await restoreKey(meta)
+    return true
   }
 
-  // Fresh install (or cleared legacy) — generate new key
   const key = await generateAesKey()
   const rawKey = await exportKey(key)
   const salt = crypto.getRandomValues(new Uint8Array(16))
   const verifier = await encryptBytes(key, new TextEncoder().encode(VERIFIER_TEXT))
 
-  await putMeta({
-    salt,
-    verifierIv: verifier.iv,
-    verifierCt: verifier.ct,
-    exportedKey: rawKey,
-  })
-
-  _key = key
+  try {
+    await putMeta({ salt, verifierIv: verifier.iv, verifierCt: verifier.ct, exportedKey: rawKey }, true)
+    _key = key
+  } catch (error) {
+    if (error?.name !== 'ConstraintError') throw error
+    // Another tab initialized the store after our read.
+    await restoreKey(await getMeta())
+  }
   return true
-}
-
-/**
- * Clear all credential data (IndexedDB stores). Used when migrating from
- * v1 where we can't recover the key.
- */
-async function clearAllData() {
-  const db = await openDb()
-  const tx = db.transaction([STORE_META, STORE_APPLE], 'readwrite')
-  tx.objectStore(STORE_META).delete('master')
-  tx.objectStore(STORE_APPLE).clear()
-  return new Promise((resolve, reject) => {
-    tx.oncomplete = () => resolve()
-    tx.onerror = () => reject(tx.error)
-  })
 }
 
 // ── Legacy API kept for compat (no-ops / thin wrappers) ───────────
@@ -259,8 +242,9 @@ export async function listAppleAccounts() {
 export async function deleteAppleAccount(email) {
   const db = await openDb()
   return new Promise((resolve, reject) => {
-    const req = txStore(db, STORE_APPLE, 'readwrite').delete(email)
-    req.onsuccess = () => resolve()
-    req.onerror = () => reject(req.error)
+    const tx = db.transaction(STORE_APPLE, 'readwrite')
+    tx.objectStore(STORE_APPLE).delete(email)
+    tx.oncomplete = () => resolve()
+    tx.onabort = () => reject(tx.error)
   })
 }

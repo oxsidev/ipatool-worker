@@ -41,14 +41,15 @@
                   AES-256-GCM
                 </div>
                 <p class="sr-copy">
-                  Apple 账号凭据以 AES-256-GCM 加密存储在本地浏览器中，密钥自动管理，无需手动操作。
+                  Apple 账号凭据以 AES-256-GCM 加密存储在本地浏览器中，密钥自动管理，无需手动操作
                 </p>
                 <p
                   class="sr-status"
                   :class="encryptionReady ? 'sr-status--success' : 'sr-status--warning'"
                 >
-                  {{ encryptionReady ? '✓ 加密已就绪' : '⏳ 初始化中…' }}
+                  {{ encryptionError || (encryptionReady ? '✓ 加密已就绪' : '⏳ 初始化中…') }}
                 </p>
+                <MobileButton v-if="encryptionError" size="small" @click="refreshState">重试</MobileButton>
               </div>
             </div>
           </div>
@@ -91,9 +92,11 @@
               <button
                 type="button"
                 class="sr-btn sr-btn--delete"
+                :aria-label="`删除 ${email}`"
+                :disabled="Boolean(deletingEmail)"
                 @click.stop="onDeleteAccount(email)"
               >
-                ✕
+                {{ deletingEmail === email ? '删除中…' : '✕' }}
               </button>
             </div>
           </div>
@@ -211,14 +214,15 @@
         <div class="settings-card">
           <button
             class="settings-row settings-row--interactive"
-            @click="onLogout"
+            :disabled="loggingOut"
+            @click="emit('logout')"
           >
             <div class="sr-left">
               <div class="sr-icon sr-icon--danger">
                 🚪
               </div>
               <div class="sr-label sr-label--danger">
-                退出登录
+                {{ loggingOut ? '退出中…' : '退出登录' }}
               </div>
             </div>
             <div class="sr-right">
@@ -281,6 +285,7 @@ import {
   isUnlocked,
 } from '../utils/credentials.js'
 import { Store } from '../utils/appleApi.js'
+import { Confirm } from './MobileConfirm.vue'
 import { Toast } from './MobileToast.vue'
 import { describeLoginFailure, loginFailureText } from '../utils/loginFailureDetail.js'
 import { identifyStoreRegion, formatRegionLabel } from '../utils/regionIdentity.js'
@@ -291,6 +296,7 @@ import {
 } from '../utils/accountSelection.js'
 import { useDark } from '../composables/useDark'
 
+defineProps({ loggingOut: Boolean })
 const emit = defineEmits(['logout', 'navigate-to-appearance'])
 const appStore = useAppStore()
 const { darkModeLabel } = useDark()
@@ -299,10 +305,12 @@ const accountManager = useAppleAccountManager()
 const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'dev'
 
 const encryptionReady = ref(false)
+const encryptionError = ref('')
 const appleEmails = ref([])
 const accountRegions = ref({})
 const defaultEmail = ref('')
 const defaultFeedback = ref({ email: '', phase: 'idle', text: '' })
+const deletingEmail = ref('')
 const showAddForm = ref(false)
 const addForm = reactive({
   email: '',
@@ -361,16 +369,31 @@ async function refreshRestoredAccounts() {
 }
 
 async function refreshState() {
-  await accountManager.refreshState()
-  encryptionReady.value = isUnlocked()
-  if (encryptionReady.value) await refreshAccounts()
+  encryptionError.value = ''
+  try {
+    await accountManager.refreshState()
+    encryptionReady.value = isUnlocked()
+    if (encryptionReady.value) await refreshAccounts()
+  } catch {
+    encryptionError.value = '无法初始化本地凭据加密'
+  }
 }
 
 async function onDeleteAccount(email) {
-  if (!confirm(`删除 ${email}？`)) return
-  await deleteAppleAccount(email)
-  forgetDefaultAccount(email, localStorage)
-  await refreshAccounts()
+  if (deletingEmail.value) return
+  deletingEmail.value = email
+  try {
+    if (!await Confirm.show({ title: '删除账号', message: `删除 ${email}？`, type: 'danger' })) return
+    await deleteAppleAccount(email)
+    forgetDefaultAccount(email, localStorage)
+    await refreshRestoredAccounts()
+    await refreshAccounts()
+    Toast.success('Apple 账号已删除')
+  } catch {
+    Toast.error('无法删除本地账号，请重试')
+  } finally {
+    deletingEmail.value = ''
+  }
 }
 
 function resetAddForm() {
@@ -427,7 +450,7 @@ async function onAddAccount() {
     })
 
     resetAddForm()
-    await refreshAccounts()
+    await refreshRestoredAccounts()
     Toast.success('Apple 账号已添加')
   } catch (e) {
     addForm.error = login.signal.aborted
@@ -436,13 +459,6 @@ async function onAddAccount() {
   } finally {
     addForm.verifying = false
   }
-}
-
-async function onLogout() {
-  if (!confirm('确认退出登录？')) return
-  await appStore.logoutAdmin()
-  Toast.success('已退出登录')
-  emit('logout')
 }
 
 onMounted(async () => {

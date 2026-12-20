@@ -1,4 +1,5 @@
 import { accountFilePattern } from './accountBackup.js'
+import { notifyAdminSessionExpired } from './api.js'
 
 export const davDefaults = {
   url: 'https://box.oonn.me/dav',
@@ -9,7 +10,7 @@ export const davDefaults = {
 
 export function davBackupNames(xml, directory, Parser = globalThis.DOMParser) {
   const document = new Parser().parseFromString(xml, 'application/xml')
-  if (document.documentElement.namespaceURI !== 'DAV:' ||
+  if (document.documentElement?.namespaceURI !== 'DAV:' ||
     document.documentElement.localName !== 'multistatus') throw new Error('无法读取 WebDAV 目录列表')
   const names = new Set()
   const root = decodeURIComponent(directory.pathname)
@@ -57,7 +58,7 @@ export function createDav({ url, username, password, directory }, request = fetc
   ).join(''))
 
   function fail(method, status) {
-    if (status === 401) return new Error('鉴权失败，请检查管理员会话和 WebDAV 用户名及密码')
+    if (status === 401) return new Error('WebDAV 鉴权失败，请检查用户名和密码')
     if (status === 413) return new Error('WebDAV 请求或响应超过 256 KiB')
     if (status === 504) return new Error('WebDAV 请求超时')
     return new Error(`WebDAV ${method} 失败（HTTP ${status}）`)
@@ -79,6 +80,10 @@ export function createDav({ url, username, password, directory }, request = fetc
       })
     } catch {
       throw new Error('无法连接 WebDAV 代理')
+    }
+    if (response.status === 401 && response.headers.get('content-type')?.startsWith('application/json')) {
+      notifyAdminSessionExpired(response)
+      throw new Error('管理员会话已过期，请重新登录')
     }
     if (response.ok || allow.includes(response.status)) return response
     throw fail(method, response.status)
@@ -113,7 +118,7 @@ export function createDav({ url, username, password, directory }, request = fetc
     },
     async list() {
       const response = await send('PROPFIND', folder, { depth: 1, allow: [404] })
-      if (response.status === 404) return []
+      if (response.status === 404) throw new Error('WebDAV 备份目录不存在，请先备份')
       return davBackupNames(await response.text(), folder, Parser)
     },
     async get(name) {

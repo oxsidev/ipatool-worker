@@ -25,7 +25,6 @@
           autocomplete="username"
           placeholder="请输入用户名"
           :error="loginErrors.username"
-          @keyup.enter="handleLogin"
         />
 
         <MobileInput
@@ -36,29 +35,21 @@
           autocomplete="current-password"
           placeholder="请输入密码"
           :error="loginErrors.password"
-          @keyup.enter="handleLogin"
         />
 
+        <p v-if="submitError" role="alert" class="text-sm text-red-600">
+          {{ submitError }}
+        </p>
         <button
           type="submit"
-          class="hidden"
-          aria-hidden="true"
-        />
-
-        <button
-          type="button"
           class="login-btn"
           :disabled="loginLoading"
-          @click="handleLogin"
         >
-          {{ loginLoading ? '登录中...' : '登录' }}
+          {{ loginLoading ? '登录中…' : '登录' }}
         </button>
       </form>
 
       <div class="mt-6 text-center">
-        <p class="mb-2 text-[12px] text-txt-tertiary dark:text-txt-dark-tertiary">
-          首次登录需要修改初始密码
-        </p>
         <p class="text-[12px] text-txt-tertiary dark:text-txt-dark-tertiary">
           v{{ appVersion }}
         </p>
@@ -79,6 +70,7 @@ const appStore = useAppStore()
 const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'dev'
 
 const loginLoading = ref(false)
+const submitError = ref('')
 
 const loginForm = reactive({
   username: '',
@@ -97,28 +89,31 @@ function clearLoginErrors() {
 
 function validateLoginForm() {
   clearLoginErrors()
-  if (!loginForm.username) {
+  if (!loginForm.username.trim()) {
     loginErrors.username = '请输入用户名'
-    throw new Error('请输入用户名')
+    return false
   }
   if (!loginForm.password) {
     loginErrors.password = '请输入密码'
-    throw new Error('请输入密码')
+    return false
   }
+  return true
 }
 
 const handleLogin = async () => {
+  if (loginLoading.value) return
+  submitError.value = ''
+  if (!validateLoginForm()) return
   try {
-    validateLoginForm()
     loginLoading.value = true
     await appStore.loginAdmin(loginForm.username, loginForm.password)
     Toast.success('登录成功')
     emit('login-success')
   } catch (e) {
     if (e?.status === 429) {
-      Toast.error(`登录尝试过多，请 ${e.retryAfter || 60} 秒后重试`)
+      submitError.value = `登录尝试过多，请 ${e.retryAfter || 60} 秒后重试`
     } else {
-      Toast.error(e?.message || '登录失败')
+      submitError.value = e?.status ? e.message : '登录失败，请检查连接后重试'
     }
   } finally {
     loginLoading.value = false
@@ -128,8 +123,9 @@ const handleLogin = async () => {
 
 <style scoped>
 .login-shell {
-  min-height: 100svh;
-  min-height: 100dvh;
+  height: 100%;
+  overflow-y: auto;
+  align-items: safe center;
   padding-bottom: max(40px, var(--kb-inset-bottom, 0px));
 }
 

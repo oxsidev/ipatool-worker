@@ -88,9 +88,13 @@ describe('daily cleanup', () => {
 
   it('keeps metadata available for retry when R2 deletion fails', async () => {
     const { env, kv, r2 } = fakeEnv([asset('expired', { keep: false, expiresAt: +now })])
+    const remove = r2.delete
     r2.delete = async () => { throw new Error('R2 unavailable') }
     expect(await runScheduledCleanup(env, now)).toBe(0)
     expect(kv.store.has('asset:expired')).toBe(true)
+    r2.delete = remove
+    expect(await runScheduledCleanup(env, now)).toBe(1)
+    expect(kv.store.has('asset:expired')).toBe(false)
   })
 })
 

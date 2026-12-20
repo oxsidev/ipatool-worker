@@ -48,8 +48,8 @@ export default {
     }
   },
 
-  async scheduled(_event: ScheduledEvent, env: Env, _ctx: ExecutionContext): Promise<void> {
-    await runScheduledCleanup(env)
+  async scheduled(event: ScheduledEvent, env: Env, _ctx: ExecutionContext): Promise<void> {
+    await runScheduledCleanup(env, new Date(event.scheduledTime))
   },
 }
 
@@ -186,7 +186,7 @@ async function route(
   }
   const installMatch = path.match(/^\/i\/([^/]+)$/)
   if (installMatch) {
-    if (request.method !== 'GET') return methodNotAllowed(MAX_METHODS)
+    if (request.method !== 'GET' && request.method !== 'HEAD') return methodNotAllowed(MAX_METHODS)
     return handleInstallPage(request, env, url, installMatch[1]!)
   }
 

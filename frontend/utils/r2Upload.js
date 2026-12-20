@@ -173,9 +173,7 @@ export async function uploadMultipart({
   }
   assertUploadedSize({ declared: size, stored: data?.size })
 
-  // `segment` carries the Worker-minted expiry and signature; without it the
-  // install link would be an unsigned legacy path.
-  return { assetId: data?.assetId || assetId, segment: data?.segment || assetId }
+  return { assetId: data?.assetId || assetId, linkSegment: data?.linkSegment || data?.segment }
 }
 
 async function abortUpload(uploadId, key, fetchImpl = fetch) {

@@ -428,11 +428,15 @@ export async function handleUploadComplete(
   record.stage = 'ready'
   await saveUploadRecord(env, record)
 
-  // Mint the link here, not in the browser: only the Worker holds the HMAC
-  // secret, and a client-built /m/<assetId> is an unsigned legacy link that
-  // stops working as soon as INSTALL_LEGACY_LINKS is turned off.
-  const segment = await buildLinkSegment(env, assetId, Date.now())
-  return jsonResponse({ ok: true, assetId, segment, size: record.size, stage: 'ready' })
+  const linkSegment = await buildLinkSegment(env, assetId, Date.now())
+  return jsonResponse({
+    ok: true,
+    assetId,
+    linkSegment,
+    segment: linkSegment,
+    size: record.size,
+    stage: 'ready',
+  })
 }
 
 export async function handleUploadAbort(req: Request, env: Env): Promise<Response> {
@@ -471,7 +475,8 @@ export async function handleUploadAbort(req: Request, env: Env): Promise<Respons
 }
 
 export async function handleListAssets(_req: Request, env: Env): Promise<Response> {
-  const assets: Array<AssetMetadata & { assetId: string }> = []
+  const assets: Array<AssetMetadata & { assetId: string; linkSegment: string | null }> = []
+  const now = Date.now()
   let cursor: string | undefined = undefined
   do {
     const list: KVNamespaceListResult<unknown, string> = await env.KV.list({
@@ -483,8 +488,12 @@ export async function handleListAssets(_req: Request, env: Env): Promise<Respons
       const raw = await env.KV.get(k.name)
       if (!raw) continue
       try {
-        const m = JSON.parse(raw) as AssetMetadata
-        assets.push({ ...m, assetId: id })
+        const m = JSON.parse(raw) as AssetMetadata | null
+        if (!m?.r2Key) continue
+        const linkSegment = m.failed || (m.status && m.status !== 'ready')
+          ? null
+          : await buildLinkSegment(env, id, now)
+        assets.push({ ...m, assetId: id, linkSegment })
       } catch {}
     }
     cursor = list.list_complete ? undefined : list.cursor
@@ -512,9 +521,7 @@ async function getStorageUsage(env: Env, assetCount: number): Promise<StorageUsa
   if (cached) {
     try {
       const parsed = JSON.parse(cached) as StorageUsage
-      // Update assetCount from fresh list data
-      parsed.assetCount = assetCount
-      return parsed
+      if (parsed.assetCount === assetCount && Number.isFinite(parsed.usedBytes)) return parsed
     } catch {
       // Corrupt cache, recompute
     }
@@ -522,13 +529,11 @@ async function getStorageUsage(env: Env, assetCount: number): Promise<StorageUsa
 
   // Iterate all R2 objects and sum sizes
   let usedBytes = 0
-  let r2ObjectCount = 0
   let cursor: string | undefined = undefined
   do {
     const listed = await env.R2.list({ cursor })
     for (const obj of listed.objects) {
       usedBytes += obj.size
-      r2ObjectCount++
     }
     cursor = listed.truncated ? listed.cursor : undefined
   } while (cursor)
@@ -540,7 +545,11 @@ async function getStorageUsage(env: Env, assetCount: number): Promise<StorageUsa
   }
 
   // Cache in KV with 5-minute TTL
-  await env.KV.put(STORAGE_CACHE_KEY, JSON.stringify(usage), { expirationTtl: STORAGE_CACHE_TTL })
+  try {
+    await env.KV.put(STORAGE_CACHE_KEY, JSON.stringify(usage), { expirationTtl: STORAGE_CACHE_TTL })
+  } catch (err) {
+    console.warn('Storage cache write failed:', err)
+  }
 
   return usage
 }
@@ -561,7 +570,8 @@ export async function handleBatchDelete(req: Request, env: Env): Promise<Respons
   if (req.headers.get('x-confirm-delete') !== 'true') {
     return jsonResponse({ error: '请确认永久删除 IPA' }, { status: 400 })
   }
-  if (!Array.isArray(assetIds) || assetIds.length === 0) {
+  if (!Array.isArray(assetIds) || assetIds.length === 0 ||
+    assetIds.some(id => typeof id !== 'string' || !id)) {
     return jsonResponse({ error: 'assetIds must be a non-empty array' }, { status: 400 })
   }
   if (assetIds.length > 50) {
@@ -571,31 +581,14 @@ export async function handleBatchDelete(req: Request, env: Env): Promise<Respons
   const errors: Array<{ assetId: string; error: string }> = []
   let deleted = 0
 
-  for (const assetId of assetIds) {
+  for (const assetId of new Set(assetIds)) {
     try {
-      const raw = await env.KV.get(`asset:${assetId}`)
-      if (!raw) {
-        errors.push({ assetId, error: 'not found' })
-        continue
-      }
-      let metadata: AssetMetadata
-      try {
-        metadata = JSON.parse(raw) as AssetMetadata
-      } catch {
-        errors.push({ assetId, error: 'corrupt metadata' })
-        continue
-      }
-      try {
-        await env.R2.delete(metadata.r2Key)
-      } catch (err) {
-        console.warn('R2 delete failed for', assetId, err)
-        errors.push({ assetId, error: 'R2 delete failed' })
-        continue
-      }
-      await env.KV.delete(`asset:${assetId}`)
-      deleted++
+      const result = await deleteAsset(env, assetId)
+      if (result) errors.push({ assetId, error: result.error })
+      else deleted++
     } catch (err) {
-      errors.push({ assetId, error: (err as Error).message })
+      console.warn('Asset delete failed:', err)
+      errors.push({ assetId, error: 'delete failed' })
     }
   }
 
@@ -606,26 +599,33 @@ export async function handleBatchDelete(req: Request, env: Env): Promise<Respons
   })
 }
 
-export async function handleDeleteAsset(req: Request, env: Env, assetId: string): Promise<Response> {
-  if (req.headers.get('x-confirm-delete') !== 'true') {
-    return jsonResponse({ error: '请确认永久删除 IPA' }, { status: 400 })
-  }
-  if (!assetId) return jsonResponse({ error: 'missing assetId' }, { status: 400 })
+async function deleteAsset(env: Env, assetId: string) {
   const raw = await env.KV.get(`asset:${assetId}`)
-  if (!raw) return jsonResponse({ error: 'not found' }, { status: 404 })
-  let metadata: AssetMetadata
+  if (!raw) return { error: 'not found', status: 404 }
+  let metadata: AssetMetadata | null
   try {
-    metadata = JSON.parse(raw) as AssetMetadata
+    metadata = JSON.parse(raw) as AssetMetadata | null
+    if (!metadata?.r2Key) throw new Error('Missing R2 key')
   } catch {
-    return jsonResponse({ error: 'corrupt metadata' }, { status: 500 })
+    return { error: 'corrupt metadata', status: 500 }
   }
   try {
     await env.R2.delete(metadata.r2Key)
   } catch (err) {
     console.warn('R2 delete failed:', err)
-    return jsonResponse({ error: 'R2 删除失败' }, { status: 502 })
+    return { error: 'R2 delete failed', status: 502 }
   }
   await env.KV.delete(`asset:${assetId}`)
+  return null
+}
+
+export async function handleDeleteAsset(req: Request, env: Env, assetId: string): Promise<Response> {
+  if (req.headers.get('x-confirm-delete') !== 'true') {
+    return jsonResponse({ error: '请确认永久删除 IPA' }, { status: 400 })
+  }
+  if (!assetId) return jsonResponse({ error: 'missing assetId' }, { status: 400 })
+  const result = await deleteAsset(env, assetId)
+  if (result) return jsonResponse({ error: result.error }, { status: result.status })
   return jsonResponse({ ok: true })
 }
 

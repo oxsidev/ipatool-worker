@@ -156,7 +156,7 @@ export function useAppleAccountManager() {
   }
 
   // auto-init first use
-  if (!_stateInitialized) refreshState()
+  if (!_stateInitialized) void refreshState().catch(() => {})
 
   return {
     accounts,

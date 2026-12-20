@@ -76,7 +76,7 @@
         </label>
       </template>
 
-      <template v-if="mode === 'backup' || (mode === 'restore' && records.some(record => record.file))">
+      <template v-if="mode === 'backup' || (mode === 'restore' && records.some(record => !record.error))">
         <MobileInput
           v-model="master"
           label="备份主密码"
@@ -312,7 +312,7 @@ function runBackup() {
     } catch {
       status.value = `${summary} · 保存备份结果失败`
     }
-    await rememberConfig(summary)
+    await rememberConfig(status.value)
   })
 }
 

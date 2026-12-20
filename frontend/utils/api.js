@@ -10,6 +10,10 @@
  * @returns {Promise<{response: Response, data: any}>} Object containing response and parsed data
  * @throws {Error} If network error or invalid JSON
  */
+export function notifyAdminSessionExpired(response) {
+  if (response.status === 401) globalThis.window?.dispatchEvent(new Event('admin-session-expired'))
+}
+
 export const apiFetch = async (url, options = {}) => {
   // Ensure credentials are included
   const fetchOptions = {
@@ -19,6 +23,8 @@ export const apiFetch = async (url, options = {}) => {
 
   // Perform the fetch
   const response = await fetch(url, fetchOptions)
+
+  if (url.startsWith('/r2/')) notifyAdminSessionExpired(response)
 
   // Parse JSON response
   let data

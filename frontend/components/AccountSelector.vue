@@ -2,6 +2,7 @@
   <div
     ref="root"
     class="acct-sel"
+    @keydown.esc.stop="open = false"
     :class="{ 'account-select-bar--fused-bottom': accounts.length > 0 }"
   >
     <div
@@ -181,6 +182,10 @@ function defaultButtonText(email) {
 function onChipClick() {
   if (props.accounts.length < 2) return
   open.value = !open.value
+}
+
+function closePicker() {
+  open.value = false
 }
 
 function pickAccount(email) {
