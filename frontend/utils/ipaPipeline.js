@@ -1,10 +1,22 @@
 // End-to-end pipeline: Apple auth → choose app → download IPA from CDN →
 // WASM patch → multipart upload to R2 → return asset_id for OTA install.
+//
+// Every phase reports a stage, and every failure surfaces as a PipelineError
+// naming the stage it died in (see pipelineStages.js). Retries are bounded:
+// CDN range requests get a few attempts with backoff, never an endless loop.
 
 import { Store } from './appleApi.js'
 import { withApple2042Recovery } from './appleSessionRecovery.js'
 import { uploadMultipart } from './r2Upload.js'
 import * as wakeLock from './wakeLock.js'
+import {
+  PipelineError,
+  assertCompleteDownload,
+  isRetryableError,
+  isRetryableStatus,
+  runStage,
+  withRetry,
+} from './pipelineStages.js'
 
 let wasmModule = null
 
@@ -19,6 +31,7 @@ async function getWasm() {
 }
 
 const CDN_CHUNK_SIZE = 8 * 1024 * 1024 // 8 MB
+const CDN_RANGE_ATTEMPTS = 3
 
 function getHeader(headers, name) {
   return headers.get(name) || headers.get(name.toLowerCase()) || headers.get(name.toUpperCase())
@@ -108,23 +121,38 @@ function rangeEndFromProbe(probe) {
 
 async function fetchRange(cdnUrl, mode, start, end) {
   const url = mode === 'direct' ? cdnUrl : cdnProxyUrl(cdnUrl)
-  const resp = await fetch(url, {
-    method: 'GET',
-    mode: mode === 'direct' ? 'cors' : 'same-origin',
-    credentials: mode === 'direct' ? 'omit' : 'include',
-    cache: 'no-store',
-    headers: { Range: `bytes=${start}-${end}` },
-  })
-  if (resp.status !== 206 && resp.status !== 200) {
-    const text = await resp.text().catch(() => '')
-    throw new Error(`CDN range ${start}-${end} failed: ${resp.status}${text ? ` ${text}` : ''}`)
-  }
-  const buf = new Uint8Array(await resp.arrayBuffer())
   const expected = end - start + 1
-  if (buf.byteLength !== expected) {
-    throw new Error(`CDN range ${start}-${end} length mismatch: got ${buf.byteLength}, expected ${expected}`)
-  }
-  return buf
+  return withRetry(
+    async () => {
+      const resp = await fetchWithTimeout(
+        url,
+        {
+          method: 'GET',
+          mode: mode === 'direct' ? 'cors' : 'same-origin',
+          credentials: mode === 'direct' ? 'omit' : 'include',
+          cache: 'no-store',
+          headers: { Range: `bytes=${start}-${end}` },
+        },
+        60_000,
+      )
+      if (resp.status !== 206 && resp.status !== 200) {
+        const text = await resp.text().catch(() => '')
+        const err = new Error(`CDN 分段 ${start}-${end} 失败（HTTP ${resp.status}）${text ? ` ${text}` : ''}`)
+        err.status = resp.status
+        // Only server-side / rate-limit failures are worth another attempt.
+        err.retryable = isRetryableStatus(resp.status)
+        throw err
+      }
+      const buf = new Uint8Array(await resp.arrayBuffer())
+      if (buf.byteLength !== expected) {
+        const err = new Error(`CDN 分段 ${start}-${end} 长度不符：收到 ${buf.byteLength}，应为 ${expected}`)
+        err.retryable = true
+        throw err
+      }
+      return buf
+    },
+    { attempts: CDN_RANGE_ATTEMPTS, baseDelayMs: 500, shouldRetry: isRetryableError },
+  )
 }
 
 async function fetchIpaToBytes(cdnUrl, onProgress) {
@@ -135,6 +163,11 @@ async function fetchIpaToBytes(cdnUrl, onProgress) {
 
   const firstStart = rangeStartFromProbe(probe)
   const firstEnd = rangeEndFromProbe(probe)
+  // Refuse to assemble anything that does not start at byte 0: a probe that
+  // began mid-file would leave a hole the CDN never fills.
+  if (firstStart !== 0) {
+    throw new PipelineError('cdn-fetch', `CDN 探测返回了非起始分段（偏移 ${firstStart}）`)
+  }
   out.set(probe.firstChunk, firstStart)
   let received = probe.firstChunk.byteLength
   if (onProgress) onProgress({ received, total, fraction: received / total, mode })
@@ -149,6 +182,8 @@ async function fetchIpaToBytes(cdnUrl, onProgress) {
     if (onProgress) onProgress({ received, total, fraction: received / total, mode })
   }
 
+  // Whole-file reconciliation before the bytes go anywhere near the patcher.
+  assertCompleteDownload({ received, total })
   return out
 }
 
@@ -173,12 +208,18 @@ export async function runPipeline({
   let licenseDone = false
 
   async function authenticate(code) {
+    // Transient Apple failures are retried once in retryAppleLogin
+    // (appleLoginRetry.js): bounded backoff, cancellable, and credential /
+    // MFA / locked failures stop immediately because replaying cannot succeed.
+    // Do not wrap this in withRetry as well or the two policies multiply.
     const auth = await store.authenticate(email, applePassword, code, login)
     login?.signal?.throwIfAborted()
     if (auth._state !== 'success' || !auth.dsPersonId || !auth.passwordToken) {
-      const err = new Error(auth.customerMessage || 'Apple 登录失败，请检查账号和登录状态')
-      err.appleResult = auth
-      throw err
+      throw new PipelineError(
+        'authorize',
+        auth.customerMessage || `Apple 登录失败: ${auth.failureType || '会话信息不完整'}`,
+        { appleResult: auth },
+      )
     }
     authInfo = { dsPersonId: auth.dsPersonId, passwordToken: auth.passwordToken }
     await onAuthUpdated?.({ ...authInfo, region: auth.region })
@@ -186,14 +227,16 @@ export async function runPipeline({
 
   async function recoverAuthorization() {
     stage('apple-auth', 0.02, 'Apple 授权已失效（2042），正在重新登录…')
-    if (!applePassword) throw new Error('浏览器中没有可用的账号密码')
+    if (!applePassword) throw new PipelineError('authorize', '浏览器中没有可用的账号密码')
     await authenticate('')
   }
 
   const ensureLicense = () => withApple2042Recovery(
     () => store.ensureLicense(appIdentifier, appVerId, authInfo),
     recoverAuthorization,
-  )
+  ).catch((err) => {
+    throw err instanceof PipelineError ? err : new PipelineError('authorize', err.message, { cause: err })
+  })
 
   // Phase 1: Try reusing saved tokens via a quick ensureLicense probe.
   if (savedAuth?.dsPersonId && savedAuth?.passwordToken) {
@@ -219,9 +262,11 @@ export async function runPipeline({
     stage('apple-license', 0.05, '确认 license（buyProduct）…')
     const license = await ensureLicense()
     if (license._state !== 'success' && license.failureType !== '2034') {
-      const err = new Error('该应用可能尚未购买，请先到 App Store 完成购买')
-      err.purchaseRequired = true
-      throw err
+      throw new PipelineError(
+        'authorize',
+        license.customerMessage || '该应用可能尚未购买，请先到 App Store 完成购买',
+        { purchaseRequired: true, appleResult: license },
+      )
     }
   }
 
@@ -231,49 +276,69 @@ export async function runPipeline({
     recoverAuthorization,
   )
   if (dl._state !== 'success') {
-    throw new Error('Apple 未返回可用的下载信息，请检查授权或稍后重试')
+    throw new PipelineError(
+      'download-url',
+      dl.customerMessage || `Apple 未返回下载地址（${dl.failureType || '未知原因'}）`,
+      { appleResult: dl },
+    )
   }
   const songList0 = dl.songList?.[0]
-  if (!songList0) throw new Error('downloadProduct 返回空 songList')
+  if (!songList0) throw new PipelineError('download-url', 'Apple 返回的下载信息为空')
   const cdnUrl = songList0.URL || songList0.url
-  if (!cdnUrl) throw new Error('songList[0] missing URL')
+  if (!cdnUrl) throw new PipelineError('download-url', '下载信息缺少 URL')
 
   stage('cdn-fetch', 0.15, '探测 Apple CDN 下载方式…')
   let downloadMode = 'proxy'
-  const ipaBytes = await fetchIpaToBytes(cdnUrl, ({ fraction, received, total, mode }) => {
-    downloadMode = mode
-    const modeLabel = mode === 'direct' ? '直连' : '代理'
-    stage('cdn-fetch', 0.15 + fraction * 0.40, `${modeLabel}下载中 ${Math.round(received / 1024 / 1024)} / ${Math.round(total / 1024 / 1024)} MB`)
-  })
+  const ipaBytes = await runStage('cdn-fetch', () =>
+    fetchIpaToBytes(cdnUrl, ({ fraction, received, total, mode }) => {
+      downloadMode = mode
+      const modeLabel = mode === 'direct' ? '直连' : '代理'
+      stage('cdn-fetch', 0.15 + fraction * 0.40, `${modeLabel}下载中 ${Math.round(received / 1024 / 1024)} / ${Math.round(total / 1024 / 1024)} MB`)
+    }),
+  )
 
   stage('wasm-patch', 0.55, 'WASM 注入 sinf + iTunesMetadata…')
-  const wasm = await getWasm()
-  const patched = wasm.applyPatch(ipaBytes, JSON.stringify(songList0), email)
-
-  stage('inspect', 0.65, '检查注入结果…')
-  const inspection = wasm.inspect(patched)
-  const bundleId = inspection.bundle_id || songList0.metadata?.bundleId || ''
-  const version = inspection.bundle_short_version || songList0.metadata?.bundleShortVersionString || ''
-  const title = inspection.bundle_display_name || songList0.metadata?.bundleDisplayName || songList0.metadata?.itemName || 'App'
-
-  if (!bundleId || !version) {
-    throw new Error('无法确定 bundleId/version，IPA 可能损坏')
-  }
-
-  stage('upload', 0.7, '上传到 R2…')
-  const { assetId } = await uploadMultipart({
-    bytes: patched,
-    bundleId,
-    version,
-    title,
-    email,
-    contentType: 'application/octet-stream',
-    onProgress: ({ fraction }) => {
-      stage('upload', 0.7 + fraction * 0.28, `上传中 ${Math.round(fraction * 100)}%`)
-    },
+  const { patched, inspection, bundleId, version, title } = await runStage('patch', async () => {
+    const wasm = await getWasm()
+    const out = wasm.applyPatch(ipaBytes, JSON.stringify(songList0), email)
+    stage('inspect', 0.65, '检查注入结果…')
+    const info = wasm.inspect(out)
+    const bid = info.bundle_id || songList0.metadata?.bundleId || ''
+    const ver = info.bundle_short_version || songList0.metadata?.bundleShortVersionString || ''
+    const name = info.bundle_display_name || songList0.metadata?.bundleDisplayName || songList0.metadata?.itemName || 'App'
+    if (!bid || !ver) throw new Error('无法确定 bundleId/version，IPA 可能损坏')
+    return { patched: out, inspection: info, bundleId: bid, version: ver, title: name }
   })
 
-  stage('done', 1, `完成！asset id = ${assetId}`)
+  stage('upload', 0.7, '上传到 R2…')
+  const { assetId } = await runStage('upload', () =>
+    uploadMultipart({
+      bytes: patched,
+      bundleId,
+      version,
+      title,
+      email,
+      contentType: 'application/octet-stream',
+      onStage: ({ message }) => stage('upload', 0.7, message),
+      onProgress: ({ fraction }) => {
+        stage('upload', 0.7 + fraction * 0.28, `上传中 ${Math.round(fraction * 100)}%`)
+      },
+    }),
+  )
+
+  stage('link', 0.99, '生成安装链接…')
+  const assetLinks = await runStage('link', () => {
+    if (!assetId) throw new Error('缺少 asset id，未生成安装链接')
+    const origin = location.origin
+    const manifestUrl = `${origin}/m/${assetId}.plist`
+    return {
+      installUrl: `${origin}/i/${assetId}`,
+      manifestUrl,
+      itmsServicesUrl: `itms-services://?action=download-manifest&url=${encodeURIComponent(manifestUrl)}`,
+    }
+  })
+
+  stage('done', 1, '完成')
   return {
     assetId,
     bundleId,
@@ -281,9 +346,7 @@ export async function runPipeline({
     title,
     inspection,
     downloadMode,
-    installUrl: `${location.origin}/i/${assetId}`,
-    manifestUrl: `${location.origin}/m/${assetId}.plist`,
-    itmsServicesUrl: `itms-services://?action=download-manifest&url=${encodeURIComponent(`${location.origin}/m/${assetId}.plist`)}`,
+    ...assetLinks,
   }
   } finally {
     await wakeLock.release()

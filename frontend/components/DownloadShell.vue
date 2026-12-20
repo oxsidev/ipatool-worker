@@ -221,11 +221,16 @@
                 class="status-panel status-panel--danger"
               >
                 <div class="status-panel__title">
-                  ❌ 下载失败
+                  下载失败<template v-if="downloadErrorStage">
+                    · {{ downloadErrorStage }}
+                  </template>
                 </div>
                 <div class="status-panel__text">
                   {{ downloadError }}
                 </div>
+                <p class="status-panel__hint">
+                  已停止，未生成残缺链接 · 可重试
+                </p>
               </div>
             </div>
 
@@ -301,6 +306,9 @@ const progressStage = ref('')
 const logs = ref('')
 const downloadResult = ref(null)
 const downloadError = ref('')
+// Stage that failed, so the panel can say which step died instead of a bare
+// "下载失败". '' when the error has no stage information.
+const downloadErrorStage = ref('')
 const purchaseRequired = ref(false)
 const purchaseMessage = ref('')
 
@@ -428,6 +436,7 @@ function getPriceLabel(app) {
 async function startDownload() {
   if (!canDownload.value) return
   downloadError.value = ''
+  downloadErrorStage.value = ''
   downloadResult.value = null
   purchaseRequired.value = false
   purchaseMessage.value = ''
@@ -484,10 +493,19 @@ async function startDownload() {
       purchaseRequired.value = true
       purchaseMessage.value = e.message
       downloadError.value = ''
+      downloadErrorStage.value = ''
+    } else if (e.appleResult?.loginFailure === 'mfa') {
+      // Retryable login failures never replay an MFA prompt, so this account
+      // has to be re-authorized from settings.
+      downloadErrorStage.value = e.stageLabel || ''
+      downloadError.value = 'Apple 账号需要二次验证，请到设置页重新登录该账号并提供验证码'
+      progressStage.value = `${downloadErrorStage.value || '下载'}失败`
     } else {
-      downloadError.value = e.appleResult?.loginFailure === 'mfa'
-        ? 'Apple 账号需要二次验证，请到设置页重新登录该账号并提供验证码'
-        : (e.message || '下载失败').replace(/[。.!！]+$/, '')
+      downloadErrorStage.value = e.stageLabel || ''
+      downloadError.value = (e.message || '下载失败').replace(/[。.!！]+$/, '')
+      // Leave the progress panel showing the stage that failed so the log and
+      // the error panel agree on where it stopped.
+      progressStage.value = `${downloadErrorStage.value || '下载'}失败`
     }
   } finally {
     downloading.value = false

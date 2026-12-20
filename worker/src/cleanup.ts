@@ -11,6 +11,7 @@
 //     by `uploadedAt` ascending until usage drops back below the threshold.
 
 import type { Env, AssetMetadata } from './types'
+import { sweepIncompleteUploads } from './download-guard'
 
 const QUOTA_BYTES = 10 * 1024 * 1024 * 1024 // R2 free tier
 export const CAPACITY_THRESHOLD_FRACTION = 0.7 // start cleanup when used > 70%
@@ -98,8 +99,20 @@ export function beijing0300CutoffUtcMs(now: Date = new Date()): number {
  * Daily scheduled cleanup. Drops every asset whose uploadedAt is strictly
  * before "03:00 Beijing today". Cron schedule (in wrangler.toml) is set to
  * `0 20 * * *` UTC = 04:00 Beijing.
+ *
+ * Multipart uploads abandoned mid-flight are swept first: they never become
+ * R2 objects, so the asset scan below would not see them, and R2 keeps billing
+ * their stored parts until the upload is aborted.
  */
 export async function runScheduledCleanup(env: Env, now: Date = new Date()): Promise<number> {
+  const swept = await sweepIncompleteUploads(env, now.getTime()).catch((err) => {
+    console.warn('incomplete upload sweep failed:', err)
+    return { scanned: 0, aborted: 0, failed: 0 }
+  })
+  if (swept.aborted > 0) {
+    console.log(`upload sweep: scanned=${swept.scanned} aborted=${swept.aborted}`)
+  }
+
   const cutoff = beijing0300CutoffUtcMs(now)
   const all = await listAllAssets(env)
   const victims = all.filter((e) => e.meta.uploadedAt < cutoff)
