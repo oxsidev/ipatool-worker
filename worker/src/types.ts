@@ -10,6 +10,14 @@ export interface Env {
   SESSION_TTL_SECONDS: string
   /** Optional override for the UA used in the Apple SAP setup handshake. */
   SAP_USER_AGENT?: string
+  /** Reported by /healthz only; never includes build or binding details. */
+  APP_VERSION?: string
+  /** TTL of minted /i/ /m/ /d/ links, clamped to 7 days. */
+  INSTALL_LINK_TTL_SECONDS?: string
+  /** Set to 'off' to refuse legacy unsigned links once they have aged out. */
+  INSTALL_LEGACY_LINKS?: string
+  /** Max parts a browser may register for one upload (default 2048 = 16 GiB). */
+  UPLOAD_MAX_PARTS?: string
 
   // Secrets (wrangler secret put)
   PASSWORD_BCRYPT: string
@@ -36,4 +44,10 @@ export interface AssetMetadata {
   r2Key: string
   /** appleId email used to patch */
   email?: string
+  /** Lifecycle: 'ready' = complete and downloadable. */
+  status?: 'ready'
+  /** Set when the completed object failed post-upload reconciliation. */
+  failed?: boolean
+  /** Only set on failure records; never a real asset. */
+  error?: string
 }

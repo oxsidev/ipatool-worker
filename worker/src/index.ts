@@ -16,63 +16,16 @@ import {
 } from './r2'
 import { handleManifest, handleDownload, handleInstallPage } from './install'
 import { runScheduledCleanup } from './cleanup'
+import {
+  applyInstallPageHeaders,
+  applySecurityHeaders,
+  handleHealthz,
+  methodNotAllowed,
+  notFound,
+} from './http'
 import type { Env } from './types'
 
-const SECURITY_HEADERS = {
-  'x-content-type-options': 'nosniff',
-  'x-frame-options': 'DENY',
-  'referrer-policy': 'strict-origin-when-cross-origin',
-  'strict-transport-security': 'max-age=31536000; includeSubDomains',
-}
-
-// Strict CSP. Notes:
-// - 'wasm-unsafe-eval' is required to instantiate the ipa-wasm bundle.
-// - connect-src 'self' covers /auth, /apple/proxy, /apple/cdn, /r2, /wisp on
-//   the Worker origin (wss: at the same origin counts as 'self').
-// - img-src allows Apple's mzstatic.com (App Store artwork) and data: URIs.
-// - Apple/iTunes hosts are kept for Apple API calls and optional browser-side
-//   probes; large IPA bytes are fetched through /apple/cdn.
-const CSP = [
-  "default-src 'self'",
-  "script-src 'self' 'wasm-unsafe-eval'",
-  "connect-src 'self' https://*.itunes.apple.com https://*.phobos.apple.com https://*.apple.com https://api.timbrd.com https://apis.bilin.eu.org",
-  "img-src 'self' data: https://*.mzstatic.com",
-  "style-src 'self' 'unsafe-inline'",
-  "font-src 'self' data:",
-  "object-src 'none'",
-  "base-uri 'self'",
-  "frame-ancestors 'none'",
-  "form-action 'self'",
-].join('; ')
-
-function applySecurityHeaders(resp: Response): Response {
-  // Don't add CSP to non-HTML/JSON responses (e.g. plist for installd, R2 streams)
-  const ct = resp.headers.get('content-type') || ''
-  const isHtml = ct.startsWith('text/html')
-  const out = new Response(resp.body, resp)
-  for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
-    out.headers.set(k, v)
-  }
-  if (isHtml) {
-    out.headers.set('content-security-policy', CSP)
-  }
-  return out
-}
-
-function notFound(): Response {
-  return new Response('not found', { status: 404 })
-}
-
-function methodNotAllowed(): Response {
-  return new Response('method not allowed', { status: 405 })
-}
-
-async function handleHealthz(): Promise<Response> {
-  return new Response(
-    JSON.stringify({ ok: true, version: '0.1.0', timestamp: Date.now() }),
-    { headers: { 'content-type': 'application/json' } }
-  )
-}
+const MAX_METHODS = 'GET, HEAD'
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -81,12 +34,17 @@ export default {
 
     try {
       const resp = await route(request, env, ctx, url, path)
-      return applySecurityHeaders(resp)
+      const isInstallPage = /^\/i\/[^/]+$/.test(path)
+      return isInstallPage ? applyInstallPageHeaders(resp) : applySecurityHeaders(resp)
     } catch (err) {
       console.error('unhandled error:', err)
-      return new Response(
-        JSON.stringify({ error: 'internal server error', message: (err as Error).message }),
-        { status: 500, headers: { 'content-type': 'application/json' } }
+      // Errors are per-route and already staged; this is the last resort. No
+      // internal message, stack, or request detail leaks to the client.
+      return applySecurityHeaders(
+        new Response(JSON.stringify({ error: 'internal error' }), {
+          status: 500,
+          headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+        })
       )
     }
   },
@@ -103,8 +61,8 @@ async function route(
   url: URL,
   path: string
 ): Promise<Response> {
-  // Health
-  if (path === '/healthz') return handleHealthz()
+  // Health: public, liveness only (no bindings, ids, or config).
+  if (path === '/healthz') return handleHealthz(request, env)
 
   // Auth
   if (path === '/auth/login') return handleLogin(request, env)
@@ -158,55 +116,66 @@ async function route(
   }
 
   // R2 upload (multipart) - requires session
-  if (path === '/r2/upload-init' && request.method === 'POST') {
+  if (path === '/r2/upload-init') {
+    if (request.method !== 'POST') return methodNotAllowed('POST')
     const session = await requireSession(env, request)
     if (session instanceof Response) return session
     return handleUploadInit(request, env)
   }
   const partMatch = path.match(/^\/r2\/upload-part\/([^/]+)\/(\d+)$/)
-  if (partMatch && request.method === 'PUT') {
+  if (partMatch) {
+    if (request.method !== 'PUT') return methodNotAllowed('PUT')
     const session = await requireSession(env, request)
     if (session instanceof Response) return session
     return handleUploadPart(request, env, partMatch[1]!, parseInt(partMatch[2]!, 10))
   }
-  if (path === '/r2/upload-complete' && request.method === 'POST') {
+  if (path === '/r2/upload-complete') {
+    if (request.method !== 'POST') return methodNotAllowed('POST')
     const session = await requireSession(env, request)
     if (session instanceof Response) return session
     return handleUploadComplete(request, env, ctx)
   }
-  if (path === '/r2/upload-abort' && request.method === 'POST') {
+  if (path === '/r2/upload-abort') {
+    if (request.method !== 'POST') return methodNotAllowed('POST')
     const session = await requireSession(env, request)
     if (session instanceof Response) return session
     return handleUploadAbort(request, env)
   }
-  if (path === '/r2/list' && (request.method === 'GET' || request.method === 'POST')) {
+  if (path === '/r2/list') {
+    if (request.method !== 'GET' && request.method !== 'POST') return methodNotAllowed('GET, POST')
     const session = await requireSession(env, request)
     if (session instanceof Response) return session
     return handleListAssets(request, env)
   }
   const deleteMatch = path.match(/^\/r2\/object\/([^/]+)$/)
-  if (deleteMatch && request.method === 'DELETE') {
+  if (deleteMatch) {
+    if (request.method !== 'DELETE') return methodNotAllowed('DELETE')
     const session = await requireSession(env, request)
     if (session instanceof Response) return session
     return handleDeleteAsset(request, env, deleteMatch[1]!)
   }
-  if (path === '/r2/batch' && request.method === 'DELETE') {
+  if (path === '/r2/batch') {
+    if (request.method !== 'DELETE') return methodNotAllowed('DELETE')
     const session = await requireSession(env, request)
     if (session instanceof Response) return session
     return handleBatchDelete(request, env)
   }
 
-  // OTA install - public (installd doesn't carry cookies). Capability via opaque asset_id (UUID).
-  const manifestMatch = path.match(/^\/m\/([^/]+)\.plist$/) || path.match(/^\/m\/([^/]+)$/)
-  if (manifestMatch && request.method === 'GET') {
+  // OTA install - public (installd doesn't carry cookies). Capability is the
+  // signed, expiring link segment; anything that does not verify is one 404.
+  const manifestMatch = path.match(/^\/m\/([^/]+?)(?:\.plist)?$/)
+  if (manifestMatch) {
+    if (request.method !== 'GET' && request.method !== 'HEAD') return methodNotAllowed(MAX_METHODS)
     return handleManifest(request, env, url, manifestMatch[1]!)
   }
-  const downloadMatch = path.match(/^\/d\/([^/]+)(?:\.ipa)?$/)
-  if (downloadMatch && (request.method === 'GET' || request.method === 'HEAD')) {
+  const downloadMatch = path.match(/^\/d\/([^/]+?)(?:\.ipa)?$/)
+  if (downloadMatch) {
+    if (request.method !== 'GET' && request.method !== 'HEAD') return methodNotAllowed(MAX_METHODS)
     return handleDownload(request, env, ctx, url, downloadMatch[1]!)
   }
   const installMatch = path.match(/^\/i\/([^/]+)$/)
-  if (installMatch && request.method === 'GET') {
+  if (installMatch) {
+    if (request.method !== 'GET') return methodNotAllowed(MAX_METHODS)
     return handleInstallPage(request, env, url, installMatch[1]!)
   }
 

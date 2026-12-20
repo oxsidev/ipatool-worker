@@ -1,14 +1,29 @@
 // OTA install routes:
-//   GET /m/:assetId        -> manifest.plist (consumed by iOS installd)
-//   GET /d/:assetId        -> streams IPA from R2 (with cf.cacheTtl)
-//   GET /i/:assetId        -> human-friendly landing page with itms-services link + QR
+//   GET /m/:link        -> manifest.plist (consumed by iOS installd)
+//   GET /d/:link        -> streams IPA from R2
+//   GET /i/:link        -> human-friendly landing page with itms-services link
 //
-// installd doesn't carry cookies, so these endpoints are public-by-knowledge
-// of the random 128-bit asset_id (UUIDv4). Optional HMAC token strengthens
-// this if INSTALL_TOKEN_SECRET is set.
+// installd carries no cookie, so these endpoints are public by capability: the
+// link embeds a 256-bit random asset id plus a signed, server-verified expiry
+// (see links.ts). Every failure mode — unknown id, malformed id, expired link,
+// bad signature, missing object — answers with the same 404 body, so a probe
+// cannot tell "this asset exists" from "your link is wrong".
 
 import type { Env, AssetMetadata } from './types'
 import { ensureCapacity } from './cleanup'
+import { buildLinkSegment, parseLinkSegment, verifyLink } from './links'
+import { ASSET_CACHE_CONTROL, notFound } from './http'
+import { checkRateLimit, clientIdentity } from './ratelimit'
+
+/** Brute-force probes tolerated per IP per window before we stop answering. */
+const MISS_BUDGET = 20
+const MISS_WINDOW_SECONDS = 60
+
+interface ResolvedAsset {
+  meta: AssetMetadata
+  /** Verified path segment; sub-links are rebuilt from it so TTLs stay bounded. */
+  segment: string
+}
 
 async function loadAsset(env: Env, assetId: string): Promise<AssetMetadata | null> {
   const raw = await env.KV.get(`asset:${assetId}`)
@@ -18,6 +33,44 @@ async function loadAsset(env: Env, assetId: string): Promise<AssetMetadata | nul
   } catch {
     return null
   }
+}
+
+/** True when the link is well-formed, unexpired, signed and points at a real asset. */
+async function resolveAsset(env: Env, segment: string, nowMs: number): Promise<ResolvedAsset | null> {
+  const parsed = parseLinkSegment(segment)
+  if (!parsed) return null
+  const check = await verifyLink(env, parsed, nowMs)
+  if (!check.ok) return null
+  const meta = await loadAsset(env, parsed.assetId)
+  if (!meta || meta.failed || (meta.status && meta.status !== 'ready')) return null
+  if (!meta.r2Key) return null
+  return { meta, segment }
+}
+
+/**
+ * Single entry point for the three public routes: rate limit, resolve, and
+ * collapse every miss into one indistinguishable 404.
+ */
+async function resolveOr404(
+  req: Request,
+  env: Env,
+  segment: string
+): Promise<ResolvedAsset | Response> {
+  const identity = clientIdentity(req)
+  const misses = await checkRateLimit(env, {
+    scope: 'link-miss',
+    identity,
+    limit: MISS_BUDGET,
+    windowSeconds: MISS_WINDOW_SECONDS,
+  })
+  if (!misses.allowed) {
+    // Same body as a miss, just throttled: an enumerator learns nothing about
+    // the asset, only that it is going too fast.
+    return notFound({ 'retry-after': String(misses.retryAfter) })
+  }
+  const resolved = await resolveAsset(env, segment, Date.now())
+  if (!resolved) return notFound()
+  return resolved
 }
 
 function escapeXml(s: string): string {
@@ -83,15 +136,31 @@ function canonicalIpaFilename(meta: AssetMetadata): string {
   return `${title}@${bundleId}.ipa`
 }
 
+function parseRange(header: string | null): R2GetOptions | null {
+  if (!header) return null
+  const m = header.match(/^bytes=(\d+)-(\d*)$/)
+  if (!m) return {}
+  const start = parseInt(m[1]!, 10)
+  const end = m[2] ? parseInt(m[2]!, 10) : undefined
+  if (!Number.isFinite(start) || start < 0) return {}
+  return { range: end !== undefined ? { offset: start, length: end - start + 1 } : { offset: start } }
+}
+
 export async function handleManifest(
-  _req: Request,
+  req: Request,
   env: Env,
   url: URL,
-  assetId: string
+  segment: string
 ): Promise<Response> {
-  const meta = await loadAsset(env, assetId)
-  if (!meta) return new Response('not found', { status: 404 })
-  const ipaUrl = `${url.origin}/d/${assetId}.ipa`
+  const resolved = await resolveOr404(req, env, segment)
+  if (resolved instanceof Response) return resolved
+  const { meta } = resolved
+  // Re-mint from the asset id only: a manifest may be fetched hours after the
+  // page handed it out, and its /d/ link must still be valid at that point.
+  const parsed = parseLinkSegment(segment)
+  const assetId = parsed ? parsed.assetId : ''
+  const ipaSegment = assetId ? await buildLinkSegment(env, assetId, Date.now()) : segment
+  const ipaUrl = `${url.origin}/d/${ipaSegment}.ipa`
   const xml = buildManifestPlist({
     ipaUrl,
     bundleId: meta.bundleId,
@@ -101,7 +170,8 @@ export async function handleManifest(
   return new Response(xml, {
     headers: {
       'content-type': 'application/xml; charset=utf-8',
-      'cache-control': 'public, max-age=300',
+      // installd re-fetches this; never let a shared cache keep a stale link.
+      'cache-control': ASSET_CACHE_CONTROL,
     },
   })
 }
@@ -111,10 +181,11 @@ export async function handleDownload(
   env: Env,
   ctx: ExecutionContext,
   _url: URL,
-  assetId: string
+  segment: string
 ): Promise<Response> {
-  const meta = await loadAsset(env, assetId)
-  if (!meta) return new Response('not found', { status: 404 })
+  const resolved = await resolveOr404(req, env, segment)
+  if (resolved instanceof Response) return resolved
+  const { meta } = resolved
 
   // Treat the start of an OTA download as "the user is installing this app
   // now". Schedule a background capacity check so storage stays below the
@@ -123,19 +194,31 @@ export async function handleDownload(
     ensureCapacity(env).catch((err) => console.warn('ensureCapacity (post-download) failed:', err))
   )
 
-  const range = req.headers.get('range')
-  const r2Opts: R2GetOptions = {}
-  if (range) {
-    const m = range.match(/bytes=(\d+)-(\d*)/)
-    if (m) {
-      const start = parseInt(m[1]!, 10)
-      const end = m[2] ? parseInt(m[2]!, 10) : undefined
-      r2Opts.range = end !== undefined ? { offset: start, length: end - start + 1 } : { offset: start }
-    }
+  const r2Opts = parseRange(req.headers.get('range')) ?? {}
+  let obj: R2ObjectBody | null = null
+  try {
+    obj = await env.R2.get(meta.r2Key, r2Opts)
+  } catch (err) {
+    console.error('R2 get failed:', err)
+    return new Response('Bad Gateway', {
+      status: 502,
+      headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+    })
   }
+  // Metadata without an object means the pair is out of sync (deleted by
+  // cleanup, or an upload that never completed). Same 404 as an unknown link.
+  if (!obj) return notFound()
 
-  const obj = await env.R2.get(meta.r2Key, r2Opts)
-  if (!obj) return new Response('object missing', { status: 404 })
+  // Completeness guard: comparing against the recorded size keeps a truncated
+  // or stale object from being served as a whole IPA.
+  const objectSize = typeof obj.size === 'number' ? obj.size : null
+  if (objectSize !== null && objectSize !== meta.size && !req.headers.get('range')) {
+    console.error('asset size mismatch:', { r2Key: meta.r2Key, expected: meta.size, actual: objectSize })
+    return new Response('Bad Gateway', {
+      status: 502,
+      headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+    })
+  }
 
   if (req.method === 'HEAD') {
     return new Response(null, {
@@ -145,7 +228,7 @@ export async function handleDownload(
         'content-length': String(meta.size),
         'accept-ranges': 'bytes',
         'content-disposition': `attachment; filename="${canonicalIpaFilename(meta)}"`,
-        'cache-control': 'public, max-age=86400, immutable',
+        'cache-control': ASSET_CACHE_CONTROL,
       },
     })
   }
@@ -154,12 +237,13 @@ export async function handleDownload(
     'content-type': meta.contentType,
     'accept-ranges': 'bytes',
     'content-disposition': `attachment; filename="${canonicalIpaFilename(meta)}"`,
-    'cache-control': 'public, max-age=86400, immutable',
+    'cache-control': ASSET_CACHE_CONTROL,
   }
 
-  if (range && obj.range) {
-    const start = (obj.range as { offset: number; length?: number }).offset
-    const length = (obj.range as { offset: number; length?: number }).length ?? meta.size - start
+  const ranged = obj.range as { offset: number; length?: number } | undefined
+  if (ranged) {
+    const start = ranged.offset
+    const length = ranged.length ?? meta.size - start
     const end = start + length - 1
     headers['content-range'] = `bytes ${start}-${end}/${meta.size}`
     headers['content-length'] = String(length)
@@ -171,24 +255,29 @@ export async function handleDownload(
 }
 
 export async function handleInstallPage(
-  _req: Request,
+  req: Request,
   env: Env,
   url: URL,
-  assetId: string
+  segment: string
 ): Promise<Response> {
-  const meta = await loadAsset(env, assetId)
-  if (!meta) return new Response('not found', { status: 404 })
-  const manifestUrl = `${url.origin}/m/${assetId}.plist`
+  const resolved = await resolveOr404(req, env, segment)
+  if (resolved instanceof Response) return resolved
+  const { meta } = resolved
+  const manifestSegment = segment
+  const manifestUrl = `${url.origin}/m/${manifestSegment}.plist`
   const itms = `itms-services://?action=download-manifest&url=${encodeURIComponent(manifestUrl)}`
   const title = escapeXml(meta.title)
   const ver = escapeXml(meta.version)
   const bid = escapeXml(meta.bundleId)
   const sizeMb = (meta.size / (1024 * 1024)).toFixed(1)
+  // No CTA in the markup and the card is inert when the link only reaches
+  // installd: keep the anchor href but never inline JS (CSP forbids it).
   const html = `<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
 <title>安装 ${title}</title>
 <style>
 :root{color-scheme:light dark}
@@ -208,12 +297,12 @@ h1{margin:0 0 8px;font-size:22px}
   <h1>${title}</h1>
   <div class="meta">版本 ${ver} · ${sizeMb} MB · <code>${bid}</code></div>
   <a class="btn" href="${escapeXml(itms)}">在 iPhone 上安装</a>
-  <p class="tip">在 iPhone Safari 中点击上方按钮 → 系统会弹出"是否安装"对话框。<br>
-  如果在桌面浏览器，请用 iPhone 扫描页面 URL 二维码后再点击。</p>
+  <p class="tip">在 iPhone Safari 中点击上方按钮 → 系统会弹出"是否安装"对话框<br>
+  如果在桌面浏览器，请用 iPhone 扫描页面 URL 二维码后再点击</p>
 </div>
 </body>
 </html>`
   return new Response(html, {
-    headers: { 'content-type': 'text/html; charset=utf-8' },
+    headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': ASSET_CACHE_CONTROL },
   })
 }
