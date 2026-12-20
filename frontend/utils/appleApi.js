@@ -89,13 +89,26 @@ function utf8(bytes) {
 }
 
 // Human-readable reason for an SAP signing failure, without leaking Worker
-// internals to the user. `step` names the handshake phase that broke.
-function sapHint(detail) {
+// internals to the user. `step` names the handshake phase that broke and
+// `cause` the classifier the Worker attached (`http-403`, `timeout`, ...);
+// both are shown so the next report says which phase and which cause.
+export function sapHint(detail) {
   const step = detail?.step || ''
-  if (step === 'certificate') return '无法从 Apple 获取签名证书，请检查网络后重试'
-  if (step === 'setup' || step === 'handshake') return '与 Apple 的签名握手失败，请稍后重试'
-  if (step === 'request') return 'Worker 无法访问 Apple 签名服务'
-  return 'Worker 无法生成登录签名，请稍后重试'
+  const cause = detail?.cause || ''
+  const where =
+    step === 'certificate'
+      ? '获取签名证书失败'
+      : step === 'setup' || step === 'handshake'
+        ? '签名握手失败'
+        : step === 'request'
+          ? '签名服务地址被拒绝'
+          : '生成登录签名失败'
+  let reason = ''
+  if (/^http-\d+$/.test(cause)) reason = `，Apple 返回 HTTP ${cause.slice(5)}`
+  else if (cause === 'timeout') reason = '，请求超时'
+  else if (cause === 'network') reason = '，无法连接 Apple 签名服务'
+  else if (cause === 'unparsable-response') reason = '，Apple 响应无法解析'
+  return `${where}（${step || 'sign'}${cause ? `/${cause}` : ''}）${reason}`
 }
 
 function generateGuid() {

@@ -116,11 +116,13 @@ export async function handleAppleProxy(req: Request, env: Env, sessionId?: strin
       signature = toBase64(signed)
       signedBody = toArrayBuffer(bodyBytes)
     } catch (err) {
-      const failure = err as Error & { step?: string }
+      const failure = err as Error & { step?: string; causeCode?: string; causeDetail?: string }
       return jsonResponse(
         {
           error: 'sap unavailable',
           step: failure.step || 'sign',
+          cause: failure.causeCode,
+          causeDetail: failure.causeDetail,
           message: failure.message,
           hint: 'SAP signature could not be produced; see Worker logs',
         },
