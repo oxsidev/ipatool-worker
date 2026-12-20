@@ -1,0 +1,386 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { Store, storefrontHeader } from '../utils/appleApi.js'
+import { parsePlist, setXmlParser, buildPlist } from '../utils/plist.js'
+
+/**
+ * Minimal DOMParser stand-in for the Node test runner (the browser has a real
+ * one). It understands the XML that plist.js needs to walk: elements,
+ * attributes (ignored), text and self-closing tags.
+ */
+function decodeEntities(text) {
+  return text
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)))
+    .replace(/&amp;/g, '&')
+}
+
+function parseXml(xml) {
+  const document = { documentElement: null, childNodes: [] }
+  const stack = [{ tagName: '#document', childNodes: document.childNodes, nodeType: 9 }]
+  const tag = /<(\/?)([A-Za-z_][\w:.-]*)((?:\s+[\w:.-]+\s*=\s*"[^"]*")*)\s*(\/?)>|<!\[CDATA\[([\s\S]*?)\]\]>|<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!DOCTYPE[^>]*>|([^<]+)/g
+  let match
+  while ((match = tag.exec(xml))) {
+    const [, closing, name, , selfClosing, cdata, text] = match
+    const parent = stack[stack.length - 1]
+    if (text !== undefined || cdata !== undefined) {
+      const content = text ?? cdata
+      if (content.trim() === '') continue
+      parent.childNodes.push({ nodeType: 3, textContent: decodeEntities(content) })
+      continue
+    }
+    if (!name) continue
+    if (closing) {
+      stack.pop()
+      continue
+    }
+    const node = { tagName: name, nodeType: 1, childNodes: [], textContent: '' }
+    parent.childNodes.push(node)
+    if (!selfClosing) stack.push(node)
+  }
+  const finish = (node) => {
+    if (node.nodeType === 1) {
+      for (const child of node.childNodes) finish(child)
+      node.textContent = node.childNodes.map((child) => child.textContent).join('')
+    }
+  }
+  for (const child of document.childNodes) finish(child)
+  return document
+}
+
+function collect(node, tagName, out = []) {
+  if (node.nodeType === 1 && node.tagName === tagName) out.push(node)
+  for (const child of node.childNodes || []) collect(child, tagName, out)
+  return out
+}
+
+setXmlParser({
+  parseFromString(xml) {
+    const document = parseXml(xml)
+    return {
+      querySelector(selector) {
+        const [parentTag, childTag] = selector.split('>').map((part) => part.trim())
+        const scope = parentTag === 'plist' ? collect(document, 'plist') : []
+        const pool = scope.length ? scope : [document]
+        for (const node of pool) {
+          const found = collect(node, childTag || parentTag)
+          if (found.length) return found[0]
+        }
+        return null
+      },
+    }
+  },
+})
+
+const BAG = `<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns="http://www.apple.com/itms/">
+<Protocol>
+<plist version="1.0"><dict>
+<key>authenticateAccount</key>
+<string>https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate</string>
+</dict></plist>
+</Protocol>
+</Document>`
+
+const AUTH_OK = `<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<plist version="1.0"><dict>
+<key>dsPersonId</key><string>1234567</string>
+<key>passwordToken</key><string>token-abc</string>
+<key>accountInfo</key><dict>
+  <key>appleId</key><string>user@example.com</string>
+  <key>address</key><dict><key>firstName</key><string>Roye</string><key>countryCode</key><string>CN</string></dict>
+</dict>
+</dict></plist>`
+
+function plistFailure(code, message) {
+  return `<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<plist version="1.0"><dict>
+<key>failureType</key><string>${code}</string>
+<key>customerMessage</key><string>${message}</string>
+</dict></plist>`
+}
+
+/** Replies shaped exactly like the Worker's /apple/proxy JSON envelope. */
+function proxyReply(body, { status = 200, headers = {}, finalUrl = 'https://auth.itunes.apple.com/' } = {}) {
+  return Response.json({
+    status,
+    headers,
+    body: Buffer.from(body).toString('base64'),
+    finalUrl,
+  })
+}
+
+function stubFetch(t, handler) {
+  const calls = []
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const payload = JSON.parse(init.body)
+    calls.push(payload)
+    return handler(payload, calls.length)
+  })
+  return calls
+}
+
+function noDocument(t) {
+  globalThis.document = {
+    body: { append() {} },
+    getElementById: () => null,
+    createElement: () => ({ set textContent(_v) {}, remove() {} }),
+  }
+  t.after(() => { delete globalThis.document })
+}
+
+test('the auth endpoint is normalised to a trailing slash before the request', async (t) => {
+  noDocument(t)
+  // Apple answers the bare path with a 301 that carries no Location, so the
+  // request must never leave for it in the first place.
+  const calls = stubFetch(t, (payload) => {
+    if (payload.method === 'GET') return proxyReply(BAG)
+    return proxyReply(AUTH_OK)
+  })
+
+  const store = new Store()
+  const result = await store.authenticate('user@example.com', 'secret', '')
+
+  assert.equal(result._state, 'success')
+  assert.equal(result.dsPersonId, '1234567')
+  assert.equal(result.region, 'CN')
+  assert.equal(calls.length, 2)
+  // The bag points at the buy host's authenticate action; the bug was sending
+  // it without the trailing slash Apple requires.
+  assert.match(
+    calls[1].url,
+    /^https:\/\/buy\.itunes\.apple\.com\/WebObjects\/MZFinance\.woa\/wa\/authenticate\/\?guid=/,
+  )
+  // Only the exact bytes are signed; the Worker does that, not the browser.
+  assert.equal(calls[1].sapSignature, true)
+  assert.equal(calls[1].headers['X-Apple-ActionSignature'], undefined)
+})
+
+test('a redirect with no Location is a readable failure, not a replay loop', async (t) => {
+  noDocument(t)
+  let authAttempts = 0
+  stubFetch(t, (payload) => {
+    if (payload.method === 'GET') return proxyReply(BAG)
+    authAttempts += 1
+    return proxyReply('', { status: 301, headers: {} })
+  })
+
+  const store = new Store()
+  const result = await store.authenticate('user@example.com', 'secret', '')
+
+  assert.equal(result._state, 'failure')
+  assert.equal(result.failureType, 'RedirectError')
+  // It used to loop four times against the same URL before guessing.
+  assert.equal(authAttempts, 1)
+  assert.doesNotMatch(result.customerMessage, /RedirectError/)
+  assert.doesNotMatch(result.customerMessage, /。$/)
+})
+
+test('a redirect to an approved Apple host is followed once with the new URL', async (t) => {
+  noDocument(t)
+  const calls = stubFetch(t, (payload) => {
+    if (payload.method === 'GET') return proxyReply(BAG)
+    if (calls.length === 2) {
+      return proxyReply('', {
+        status: 302,
+        headers: { location: 'https://p71-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/' },
+      })
+    }
+    return proxyReply(AUTH_OK)
+  })
+
+  const store = new Store()
+  const result = await store.authenticate('user@example.com', 'secret', '')
+
+  assert.equal(result._state, 'success')
+  assert.equal(calls.length, 3)
+  assert.match(calls[2].url, /^https:\/\/p71-buy\.itunes\.apple\.com\/WebObjects\/MZFinance\.woa\/wa\/authenticate\/\?guid=/)
+  // A pod redirect also tells us which store pod to use later.
+  assert.equal(store.pod, '71')
+})
+
+test('a redirect away from Apple is refused instead of being followed', async (t) => {
+  noDocument(t)
+  const calls = stubFetch(t, (payload) => {
+    if (payload.method === 'GET') return proxyReply(BAG)
+    return proxyReply('', { status: 302, headers: { location: 'https://evil.example/steal' } })
+  })
+
+  const store = new Store()
+  const result = await store.authenticate('user@example.com', 'secret', '')
+
+  assert.equal(result._state, 'failure')
+  assert.equal(result.failureType, 'RedirectError')
+  assert.equal(calls.length, 2)
+})
+
+test('the password step sends attempt 4 and the code step sends attempt 2', async (t) => {
+  noDocument(t)
+  const calls = stubFetch(t, (payload) => {
+    if (payload.method === 'GET') return proxyReply(BAG)
+    return proxyReply(plistFailure('-5000', 'Check the account information you entered and try again.'))
+  })
+
+  const store = new Store()
+  await store.authenticate('user@example.com', 'secret', '')
+  await store.authenticate('user@example.com', 'secret', '123456')
+
+  const bodies = calls.filter((c) => c.method === 'POST').map((c) => Buffer.from(c.body, 'base64').toString())
+  assert.ok(bodies.length >= 3)
+  const passwordBody = bodies[1]
+  const codeBody = bodies[bodies.length - 1]
+  assert.match(passwordBody, /<key>attempt<\/key><string>4<\/string>/)
+  assert.match(codeBody, /<key>attempt<\/key><string>2<\/string>/)
+  // The verification code is appended to the password, which is how Apple
+  // expects the second step to carry it.
+  assert.match(codeBody, /<key>password<\/key><string>secret123456<\/string>/)
+})
+
+test('a wrong password is reported as credentials, never as a code prompt', async (t) => {
+  noDocument(t)
+  const calls = stubFetch(t, (payload) => {
+    if (payload.method === 'GET') return proxyReply(BAG)
+    return proxyReply(plistFailure('-5000', 'Check the account information you entered and try again.'))
+  })
+
+  const store = new Store()
+  const result = await store.authenticate('user@example.com', 'wrong', '')
+
+  assert.equal(result._state, 'failure')
+  // The first sign-in is replayed once: Apple returns -5000 for a correct
+  // password on the very first attempt.
+  assert.equal(calls.filter((c) => c.method === 'POST').length, 2)
+  assert.equal(result.needsMfa, undefined)
+  assert.match(result.customerMessage, /密码不正确/)
+  assert.doesNotMatch(result.customerMessage, /验证码/)
+})
+
+test('a real verification challenge asks for the code instead of retrying', async (t) => {
+  noDocument(t)
+  const calls = stubFetch(t, (payload) => {
+    if (payload.method === 'GET') return proxyReply(BAG)
+    return proxyReply(plistFailure('-1006', 'Enter the verification code sent to your devices.'))
+  })
+
+  const store = new Store()
+  const result = await store.authenticate('user@example.com', 'secret', '')
+
+  assert.equal(result._state, 'failure')
+  assert.equal(result.needsMfa, true)
+  assert.equal(calls.filter((c) => c.method === 'POST').length, 1)
+  assert.match(result.customerMessage, /验证码/)
+})
+
+test('a failing bag falls back to the native host instead of crashing', async (t) => {
+  noDocument(t)
+  const calls = stubFetch(t, (payload) => {
+    if (payload.method === 'GET') throw new TypeError('network down')
+    return proxyReply(AUTH_OK)
+  })
+
+  const store = new Store()
+  const result = await store.authenticate('user@example.com', 'secret', '')
+
+  assert.equal(result._state, 'success')
+  assert.match(calls[calls.length - 1].url, /^https:\/\/auth\.itunes\.apple\.com\/auth\/v1\/native\/fast\/\?guid=/)
+})
+
+test('a bag answer that omits authenticateAccount does not crash the login', async (t) => {
+  noDocument(t)
+  const calls = stubFetch(t, (payload) => {
+    if (payload.method === 'GET') return proxyReply('<plist version="1.0"><dict><key>other</key><string>x</string></dict></plist>')
+    return proxyReply(AUTH_OK)
+  })
+
+  const store = new Store()
+  const result = await store.authenticate('user@example.com', 'secret', '')
+  assert.equal(result._state, 'success')
+  assert.match(calls[calls.length - 1].url, /native\/fast\/\?guid=/)
+})
+
+test('cancelling the login stops it before any request is sent', async (t) => {
+  noDocument(t)
+  const calls = stubFetch(t, () => proxyReply(AUTH_OK))
+  const controller = new AbortController()
+  controller.abort()
+
+  const store = new Store()
+  await assert.rejects(
+    store.authenticate('user@example.com', 'secret', '', { signal: controller.signal }),
+    { name: 'AbortError' },
+  )
+  assert.equal(calls.length, 0)
+})
+
+test('store calls follow the pod and carry the account storefront and token', async (t) => {
+  noDocument(t)
+  const calls = stubFetch(t, (payload) => {
+    if (payload.method === 'GET') {
+      return proxyReply(BAG, { headers: { pod: '28' } })
+    }
+    return proxyReply(`<plist version="1.0"><dict><key>songList</key><array/></dict></plist>`)
+  })
+
+  const store = new Store()
+  await store.authenticate('user@example.com', 'secret', '')
+  assert.equal(store.pod, '28')
+
+  await store.ensureLicense('284882215', '1.2', {
+    dsPersonId: '1234567',
+    passwordToken: 'token-abc',
+    region: 'CN',
+  })
+
+  const storeCall = calls.filter((c) => c.method === 'POST').pop()
+  assert.match(storeCall.url, /^https:\/\/p28-buy\.itunes\.apple\.com\/WebObjects\/MZFinance\.woa\/wa\/buyProduct\?guid=/)
+  assert.equal(storeCall.headers['X-Dsid'], '1234567')
+  assert.equal(storeCall.headers['iCloud-DSID'], '1234567')
+  assert.equal(storeCall.headers['X-Token'], 'token-abc')
+  assert.equal(storeCall.headers['X-Apple-Store-Front'], '143465-19,29')
+})
+
+test('the download request carries the fields Apple expects', async (t) => {
+  noDocument(t)
+  const calls = stubFetch(t, () => proxyReply(`<plist version="1.0"><dict><key>songList</key><array/></dict></plist>`))
+  const store = new Store()
+  await store.downloadProduct('284882215', '893559076', { dsPersonId: '1', passwordToken: 't', region: 'US' })
+
+  const body = Buffer.from(calls[0].body, 'base64').toString()
+  assert.match(body, /<key>salableAdamId<\/key><string>284882215<\/string>/)
+  assert.match(body, /<key>serialNumber<\/key><string>0<\/string>/)
+  assert.match(body, /<key>externalVersionId<\/key><string>893559076<\/string>/)
+  assert.match(body, /<key>creditDisplay<\/key><string><\/string>/)
+})
+
+test('storefront headers cover the shortlist and degrade safely', () => {
+  assert.equal(storefrontHeader('CN'), '143465-19,29')
+  assert.equal(storefrontHeader('us'), '143441-1,29')
+  assert.equal(storefrontHeader('UK'), '143444-2,29')
+  // An unmapped country still resolves through the numeric storefront table.
+  assert.equal(storefrontHeader('JP'), '143462-9,29')
+  assert.equal(storefrontHeader('143441'), '143441-1,29')
+  assert.equal(storefrontHeader('ZZ'), null)
+  assert.equal(storefrontHeader(''), null)
+})
+
+test('plist dicts pair each key with the very next element', () => {
+  // A stray element must not shift every following key onto the wrong value.
+  const stray = `<plist version="1.0"><dict><key>a</key><string>1</string><key>b</key><string>2</string><key>c</key><string>3</string></dict></plist>`
+  assert.deepEqual(parsePlist(stray), { a: '1', b: '2', c: '3' })
+
+  const nested = parsePlist(`<plist version="1.0"><dict>
+    <key>songList</key><array><dict><key>URL</key><string>https://x/y.ipa</string><key>metadata</key><dict><key>itemId</key><integer>42</integer></dict></dict></array>
+    <key>failureType</key><string>2034</string>
+  </dict></plist>`)
+  assert.equal(nested.songList[0].URL, 'https://x/y.ipa')
+  assert.equal(nested.songList[0].metadata.itemId, 42)
+  assert.equal(nested.failureType, '2034')
+})
+
+test('building a plist round-trips through the parser', () => {
+  const xml = buildPlist({ appleId: 'a@b.c', attempt: '4', password: 'p&w<x>' })
+  assert.deepEqual(parsePlist(xml), { appleId: 'a@b.c', attempt: '4', password: 'p&w<x>' })
+})

@@ -23,6 +23,9 @@ command = "pnpm install --frozen-lockfile && cd worker && npm install --ignore-s
 directory = "./dist"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
+# Route every request through the Worker so security headers apply to
+# static assets too (otherwise existing files bypass the Worker).
+run_worker_first = true
 
 # Private R2 bucket where patched IPAs live. Capacity-driven cleanup runs
 # after each upload + each /d/ download; daily cron at 04:00 Beijing wipes
@@ -46,7 +49,16 @@ crons = ["0 20 * * *"]
 USERNAME = "owner"
 APPLE_HOST_ALLOWLIST = "*.itunes.apple.com,*.apple.com,*.apple-cloudkit.com,*.phobos.apple.com,init-p01st.push.apple.com"
 SESSION_TTL_SECONDS = "2592000"
+APP_VERSION = "0.1.0"
+# Public /i/ /m/ /d/ capability links: lifetime and legacy acceptance.
+# INSTALL_LINK_TTL_SECONDS is clamped to 7 days. INSTALL_LEGACY_LINKS="off"
+# refuses unsigned legacy links once previously distributed ones have aged out.
+INSTALL_LINK_TTL_SECONDS = "86400"
+INSTALL_LEGACY_LINKS = "on"
+# Multipart part cap for one upload (8 MiB parts → 2048 ≈ 16 GiB of headroom).
+UPLOAD_MAX_PARTS = "2048"
 
 # Secrets (set via `wrangler secret put` or the Deploy button prompt):
 #   PASSWORD_BCRYPT  — bcrypt hash of your login password (cost ≥ 12)
-#   INSTALL_TOKEN_SECRET (optional) — HMAC key for /m/ /d/ capability tokens
+#   INSTALL_TOKEN_SECRET (optional) — HMAC key for /m/ /d/ capability tokens.
+#     When unset, links are issued unsigned (legacy format) and never expire.

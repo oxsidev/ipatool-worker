@@ -27,9 +27,9 @@
             v-for="mode in darkModes"
             :key="mode.value"
             :class="['ap-option', { 'ap-option--selected': darkMode === mode.value }]"
+            :aria-pressed="darkMode === mode.value"
             @click="setDarkMode(mode.value)"
           >
-            <div :class="['ap-radio', { 'ap-radio--selected': darkMode === mode.value }]" />
             <div class="ap-option__info">
               <div class="ap-option__label">
                 {{ mode.label }}
@@ -38,6 +38,7 @@
                 {{ mode.desc }}
               </div>
             </div>
+            <div :class="['ap-radio', { 'ap-radio--selected': darkMode === mode.value }]" />
           </button>
         </div>
       </div>
@@ -51,6 +52,7 @@
             v-for="color in accentColors"
             :key="color.value"
             :aria-label="color.label"
+            :aria-pressed="accentColor === color.value"
             :class="['color-swatch', { 'color-swatch--active': accentColor === color.value }]"
             :style="{ background: color.value }"
             @click="setAccentColor(color.value)"
@@ -188,9 +190,12 @@ function setAccentColor(color) {
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  /* 触控目标 ≥ 44px */
+  min-height: var(--size-control-md, 44px);
+  min-width: 44px;
   border: none;
   background: transparent;
-  padding: 0;
+  padding: 0 var(--space-1, 4px) 0 0;
   font-size: 15px;
   font-weight: 500;
   color: var(--color-primary);
@@ -216,6 +221,9 @@ function setAccentColor(color) {
 .ap-body {
   flex: 1;
   overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
 }
 
 .ap-section {
@@ -249,7 +257,8 @@ function setAccentColor(color) {
   display: flex;
   align-items: center;
   gap: 12px;
-  min-height: var(--size-control-lg);
+  /* 触控目标 ≥ 44px */
+  min-height: max(var(--size-control-lg), var(--size-control-md, 44px));
   padding: 12px 16px;
   border: 0;
   border-bottom: 1px solid var(--color-border);
@@ -302,6 +311,8 @@ function setAccentColor(color) {
 }
 
 .ap-option__info {
+  flex: 1;
+  text-align: left;
   display: flex;
   flex-direction: column;
   gap: 2px;

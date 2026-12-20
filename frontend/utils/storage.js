@@ -4,10 +4,13 @@
  */
 
 export const STORAGE_KEYS = {
-  // 账号相关
+  // 账号相关（只记邮箱或选择，不含密码 / token / cookie）
   ACCOUNTS: 'ipa_accounts',
   SELECTED_ACCOUNT_INDEX: 'ipa_selected_account_index',
   SELECTED_ACCOUNT_KEY: 'ipa_selected_account_key',
+  DEFAULT_APPLE_ACCOUNT: 'ipa_default_apple_account',
+  DOWNLOAD_HISTORY: 'ipa_download_history_v1',
+  PURCHASE_RECORDS: 'ipa_purchase_records_v1',
 
   // 外观设置
   DARK_MODE: 'appearance-dark-mode',

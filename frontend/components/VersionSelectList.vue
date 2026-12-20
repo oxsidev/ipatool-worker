@@ -39,7 +39,7 @@
     <template v-else>
       <div class="vs-list">
         <label
-          v-for="(ver, idx) in versions"
+          v-for="ver in versions"
           :key="ver.id"
           class="vs-item"
           :class="{ active: selectedId === ver.id }"
@@ -107,13 +107,14 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, nextTick } from 'vue'
+import { ref, computed, watch } from 'vue'
 import MobileInput from './MobileInput.vue'
 
 const props = defineProps({
   app: { type: Object, default: null },
   accountEmail: { type: String, default: '' },
   accountRegion: { type: String, default: '' },
+  presetVersionId: { type: String, default: '' },
 })
 
 const emit = defineEmits(['version-change'])
@@ -177,8 +178,14 @@ const versions = computed(() => {
 })
 
 // ── Fetch version history from worker backend ──────────
+// Switching apps while a fetch is in flight used to let the slower, older
+// response overwrite the list of the app now on screen. Only the newest
+// request may write state.
+let versionToken = 0
+
 async function fetchVersionInfo() {
   if (!props.app?.trackId) return
+  const token = ++versionToken
   loading.value = true
   loadError.value = ''
   rawVersions.value = []
@@ -189,16 +196,19 @@ async function fetchVersionInfo() {
     const resp = await fetch(`/api/versions?appid=${encodeURIComponent(appid)}&country=${encodeURIComponent(country)}`, {
       headers: { 'Content-Type': 'application/json' },
     })
+    if (token !== versionToken) return
     if (!resp.ok) throw new Error(`查询失败 (${resp.status})`)
     const json = await resp.json()
+    if (token !== versionToken) return
     if (json.ok && Array.isArray(json.data)) {
       rawVersions.value = json.data
     }
   } catch (e) {
+    if (token !== versionToken) return
     console.warn('Version history fetch failed:', e)
     loadError.value = e.message || '版本查询失败'
   } finally {
-    loading.value = false
+    if (token === versionToken) loading.value = false
   }
 }
 
@@ -224,17 +234,16 @@ function toggleManual() {
 // ── Watchers ───────────────────────────────────────────
 
 // When app changes, reset state and fetch
-watch(() => props.app, (newApp) => {
+watch(() => [props.app, props.presetVersionId], ([newApp, preset]) => {
   selectedId.value = ''
-  showManual.value = false
-  manualId.value = ''
+  showManual.value = Boolean(preset)
+  manualId.value = preset
   loadError.value = ''
   rawVersions.value = []
 
   if (newApp) {
     fetchVersionInfo()
-    // Emit '' (latest) as default selection
-    nextTick(() => emit('version-change', ''))
+    emit('version-change', preset)
   }
 }, { immediate: true })
 
@@ -325,6 +334,7 @@ watch(manualId, (v) => {
 }
 
 .vs-retry {
+  min-height: var(--size-control-md, 44px);
   padding: 4px 12px;
   border-radius: var(--radius-md, 8px);
   border: 1px solid var(--color-border, #ebebeb);
@@ -343,12 +353,19 @@ watch(manualId, (v) => {
   display: flex;
   flex-direction: column;
   gap: var(--space-2, 8px);
+  /* 长版本列表在 sheet 内滚动，不把弹层顶出去 */
+  max-height: min(46dvh, 360px);
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
 }
 
 .vs-item {
   display: flex;
   align-items: flex-start;
   gap: var(--space-3, 12px);
+  /* 触控目标 ≥ 44px */
+  min-height: var(--size-control-md, 44px);
   padding: var(--space-2, 8px) var(--space-3, 12px);
   border-radius: var(--radius-lg, 12px);
   border: 1px solid var(--color-border, #ebebeb);
@@ -369,6 +386,8 @@ watch(manualId, (v) => {
 
 /* ── Radio Circle ─────────────────────────────────── */
 .vs-radio-circle {
+  order: 1;
+  margin-inline-start: auto;
   flex-shrink: 0;
   width: 20px;
   height: 20px;
@@ -450,6 +469,8 @@ watch(manualId, (v) => {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  /* 触控目标 ≥ 44px */
+  min-height: var(--size-control-md, 44px);
   padding: 4px 0;
   background: transparent;
   border: none;

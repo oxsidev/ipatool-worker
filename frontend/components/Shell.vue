@@ -21,9 +21,10 @@
       </button>
       <button
         class="desktop-logout"
+        :disabled="loggingOut"
         @click="emit('logout')"
       >
-        登出
+        {{ loggingOut ? '退出中…' : '登出' }}
       </button>
     </div>
 
@@ -47,6 +48,8 @@
             <component
               :is="currentTab"
               :key="activeTab"
+              :logging-out="loggingOut"
+              @logout="emit('logout')"
               @navigate-settings="selectTab('settings')"
               @navigate-to-appearance="subPage = 'appearance'"
             />
@@ -86,6 +89,7 @@ import homeIcon from '../assets/icons/home.svg?raw'
 import bookmarkIcon from '../assets/icons/bookmark.svg?raw'
 import settingsIcon from '../assets/icons/settings.svg?raw'
 
+defineProps({ loggingOut: Boolean })
 const emit = defineEmits(['logout'])
 
 const Download = defineAsyncComponent(() => import('./DownloadShell.vue'))
@@ -116,8 +120,28 @@ function selectTab(tabId) {
   activeTab.value = tabId
 }
 
+// Keep this in sync with the compact tab bar media query below
+// (max-width: 900px and max-height: 500px). If the bar shrinks for a landscape
+// phone while isMobile still says "desktop", the content keeps the 72px padding
+// of a bar that is no longer there — and the desktop tabs render at 800px wide.
+const MOBILE_QUERY = '(max-width: 767px), (max-width: 900px) and (max-height: 500px)'
+
+let resizeFrame = 0
+
 function checkMobile() {
-  isMobile.value = window.innerWidth < 768
+  isMobile.value = window.matchMedia?.(MOBILE_QUERY).matches
+    ?? window.innerWidth < 768
+}
+
+// Mobile browsers fire `resize` on every address-bar pixel while scrolling;
+// coalescing into one animation frame keeps a scroll from running matchMedia
+// and re-evaluating the layout dozens of times per second.
+function onResize() {
+  if (resizeFrame) return
+  resizeFrame = requestAnimationFrame(() => {
+    resizeFrame = 0
+    checkMobile()
+  })
 }
 
 function prefetchAsyncChunks() {
@@ -134,14 +158,20 @@ function prefetchAsyncChunks() {
   }
 }
 
+let prefetchTimer = null
+
 onMounted(() => {
   checkMobile()
-  window.addEventListener('resize', checkMobile)
-  setTimeout(prefetchAsyncChunks, 300)
+  window.addEventListener('resize', onResize)
+  prefetchTimer = setTimeout(prefetchAsyncChunks, 300)
 })
 
 onUnmounted(() => {
-  window.removeEventListener('resize', checkMobile)
+  window.removeEventListener('resize', onResize)
+  if (resizeFrame) cancelAnimationFrame(resizeFrame)
+  // Logging out unmounts the shell; a pending prefetch would fetch two chunks
+  // for a page the user no longer has.
+  if (prefetchTimer !== null) clearTimeout(prefetchTimer)
 })
 </script>
 
@@ -207,7 +237,8 @@ onUnmounted(() => {
 
 .desktop-logout {
   margin-left: auto;
-  height: 36px;
+  /* 触控目标 ≥ 44px */
+  min-height: var(--size-control-md, 44px);
   padding: 0 var(--space-3);
   border: 1px solid var(--color-border, #e5e5e7);
   border-radius: var(--radius-lg);
@@ -319,6 +350,37 @@ onUnmounted(() => {
 
 .shell-main.with-mobile-tabs {
   padding-bottom: calc(72px + env(safe-area-inset-bottom) + 8px);
+}
+
+/* 底部标签栏占位，供 fixed 弹层（sheet）参考，避免被栏遮住 */
+.shell {
+  --shell-tabbar-offset: 0px;
+}
+
+.shell.mobile-layout {
+  --shell-tabbar-offset: calc(72px + env(safe-area-inset-bottom) + 8px);
+}
+
+/* 横屏小屏（高度 < 500）压缩底栏，给内容留出可视高度 */
+@media (max-width: 900px) and (max-height: 500px) {
+  .mobile-tabs {
+    height: 56px;
+    padding: 4px 16px 0;
+  }
+
+  .mobile-tab {
+    flex-direction: row;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .shell-main.with-mobile-tabs {
+    padding-bottom: calc(56px + env(safe-area-inset-bottom) + 4px);
+  }
+
+  .shell.mobile-layout {
+    --shell-tabbar-offset: calc(56px + env(safe-area-inset-bottom) + 4px);
+  }
 }
 
 /* ===== Dark Mode ===== */

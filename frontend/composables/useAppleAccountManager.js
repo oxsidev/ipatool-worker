@@ -15,6 +15,8 @@ import {
   ensureInitialized,
 } from '../utils/credentials.js'
 import { Store } from '../utils/appleApi.js'
+import { describeLoginFailure, loginFailureText } from '../utils/loginFailureDetail.js'
+import { identifyStoreRegion } from '../utils/regionIdentity.js'
 
 // -- module-level singleton state --
 const accounts = ref([])
@@ -75,45 +77,55 @@ export function useAppleAccountManager() {
 
   /**
    * Verify Apple ID + optional MFA, save credentials to IndexedDB.
+   *
+   * `login` is the handle from useAppleLoginRetry(): its `signal` reaches the
+   * Apple requests so cancelling the dialog actually stops the login.
    */
-  async function verifyAndAddAccount(email, password, mfa) {
+  async function verifyAndAddAccount(email, password, mfa, login) {
     verifying.value = true
     verifyError.value = ''
     verifyResult.value = null
 
     try {
       const store = new Store()
-      const result = await store.authenticate(email, password, mfa || '')
+      const result = await store.authenticate(email, password, mfa || '', {
+        signal: login?.signal,
+      })
+      login?.signal?.throwIfAborted()
 
       if (result._state !== 'success') {
-        const msg = result.customerMessage || ''
-        const ft = result.failureType || ''
-        if (
-          msg.includes('验证码') || msg.includes('verification') ||
-          msg.includes('two-factor') || msg.includes('two step') ||
-          ft === '-5000'
-        ) {
-          verifyError.value = '需要二次验证码，请输入 6 位验证码后重试'
-        } else {
-          verifyError.value = msg || `登录失败: ${ft || '未知错误'}`
-        }
+        const detail = describeLoginFailure(result)
+        verifyError.value = detail.kind === 'unknown'
+          ? (result.customerMessage || 'Apple 登录失败，请核对账号信息后重试').replace(/[。.!！]+$/, '')
+          : loginFailureText(result)
         verifyResult.value = result
         return null
       }
 
-      await saveAppleAccount({
-        email,
-        password,
-        dsPersonId: result.dsPersonId,
-        passwordToken: result.passwordToken,
-        region: result.region || 'US',
+      const identified = identifyStoreRegion({
+        accountInfo: result.accountInfo,
+        headerRegion: result.region,
       })
+      try {
+        await saveAppleAccount({
+          email,
+          password,
+          dsPersonId: result.dsPersonId,
+          passwordToken: result.passwordToken,
+          region: identified.region || result.region || '',
+        })
+      } catch {
+        // Never report success for an account that was not persisted.
+        verifyError.value = '账号验证成功，但浏览器无法保存（存储空间不足或被禁用）'
+        verifyResult.value = result
+        return null
+      }
 
       await refreshAccounts()
       verifyResult.value = result
       return result
     } catch (e) {
-      verifyError.value = e.message || '验证失败'
+      verifyError.value = login?.signal?.aborted ? '已取消 Apple 登录' : (e.message || '验证失败').replace(/[。.!！]+$/, '')
       return null
     } finally {
       verifying.value = false
@@ -151,7 +163,7 @@ export function useAppleAccountManager() {
   }
 
   // auto-init first use
-  if (!_stateInitialized) refreshState()
+  if (!_stateInitialized) void refreshState().catch(() => {})
 
   return {
     accounts,

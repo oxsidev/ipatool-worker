@@ -76,6 +76,23 @@
     min-height: 100%;
   }
 
+  /* 小屏不横向滚动：任何子元素溢出都在自己的容器里裁掉 */
+  html,
+  body {
+    max-width: 100%;
+    overflow-x: hidden;
+    /* iOS 点击高亮统一交给组件自己控制 */
+    -webkit-tap-highlight-color: rgba(0, 0, 0, 0.08);
+    text-size-adjust: 100%;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  img,
+  video,
+  canvas {
+    max-width: 100%;
+  }
+
   html,
   body {
     margin: 0;
@@ -353,4 +370,22 @@
 .dark input[type="checkbox"],
 .dark input[type="radio"] {
   color-scheme: dark;
+}
+
+.request-notice {
+  position: fixed;
+  inset-inline: 1rem;
+  bottom: 1rem;
+  z-index: 10000;
+  max-width: 32rem;
+  margin-inline: auto;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--slate-7);
+  border-radius: 0.5rem;
+  background: var(--slate-2);
+  color: var(--slate-12);
+}
+
+#request-alert {
+  bottom: 4.5rem;
 }

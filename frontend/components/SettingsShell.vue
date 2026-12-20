@@ -41,14 +41,19 @@
                   AES-256-GCM
                 </div>
                 <p class="sr-copy">
-                  Apple 账号凭据以 AES-256-GCM 加密存储在本地浏览器中，密钥自动管理，无需手动操作。
+                  Apple 账号凭据以 AES-256-GCM 加密存储在本地浏览器中，密钥自动管理，无需手动操作
                 </p>
                 <p
                   class="sr-status"
                   :class="encryptionReady ? 'sr-status--success' : 'sr-status--warning'"
                 >
-                  {{ encryptionReady ? '✓ 加密已就绪' : '⏳ 初始化中…' }}
+                  <StatusDot
+                    :tone="encryptionError ? 'danger' : (encryptionReady ? 'success' : 'warning')"
+                    :label="encryptionError || (encryptionReady ? '凭据加密可用' : '正在初始化加密密钥')"
+                  />
+                  {{ encryptionError || (encryptionReady ? '加密已就绪' : '初始化中…') }}
                 </p>
+                <MobileButton v-if="encryptionError" size="small" @click="refreshState">重试</MobileButton>
               </div>
             </div>
           </div>
@@ -70,16 +75,32 @@
               <div class="sr-icon sr-icon--apple">
                 🍎
               </div>
-              <div class="sr-label">
-                {{ email }}
+              <div class="sr-copy-block">
+                <div class="sr-label">
+                  {{ email }}
+                </div>
+                <div class="sr-region">
+                  {{ regionText(email) }}
+                </div>
               </div>
             </div>
             <div class="sr-right">
               <button
+                type="button"
+                class="sr-btn sr-btn--default"
+                :disabled="defaultFeedback.email === email && defaultFeedback.phase === 'saving'"
+                @click.stop="onSetDefault(email)"
+              >
+                {{ defaultButtonText(email) }}
+              </button>
+              <button
+                type="button"
                 class="sr-btn sr-btn--delete"
+                :aria-label="`删除 ${email}`"
+                :disabled="Boolean(deletingEmail)"
                 @click.stop="onDeleteAccount(email)"
               >
-                ✕
+                {{ deletingEmail === email ? '删除中…' : '✕' }}
               </button>
             </div>
           </div>
@@ -125,7 +146,18 @@
               placeholder="如未开启可不填；需要时填写 6 位数字"
               inputmode="numeric"
               maxlength="6"
-            />
+            >
+              <template #label-info>
+                <InfoHint
+                  label="二次验证说明"
+                  :lines="[
+                    '提交后 Apple 会把验证码推送到该账号的受信任设备',
+                    '收到后填入上方输入框，再点一次「验证并添加」',
+                    '提交时填写的账号与密码会保留，网络恢复后可重试',
+                  ]"
+                />
+              </template>
+            </MobileInput>
             <div class="add-account-form__actions">
               <MobileButton
                 type="primary"
@@ -137,23 +169,35 @@
                 {{ addForm.verifying ? '验证中…' : '验证并添加' }}
               </MobileButton>
               <MobileButton
+                v-if="!retry"
                 type="default"
                 size="small"
-                @click="resetAddForm"
+                @click="addForm.verifying ? cancelLogin() : resetAddForm()"
               >
                 取消
               </MobileButton>
             </div>
-            <p
+            <AppleLoginRetry :retry="retry" @cancel="cancelLogin" />
+            <RetryNote
               v-if="addForm.error"
-              class="form-error"
-            >
-              {{ addForm.error }}
-            </p>
-            <p class="form-hint">
-              如果账号已开启双重认证，提交后 Apple 会自动将验证码推送至您的受信任设备，届时请在上述输入框中填写验证码并重新点击“验证并添加”。
-            </p>
+              :message="addForm.error"
+              :tone="addForm.retryable ? 'warning' : 'error'"
+              :retryable="addForm.retryable"
+              :retrying="addForm.verifying"
+              :retry-label="addForm.offline ? '网络恢复后重试' : '重试'"
+              @retry="onAddAccount"
+            />
           </div>
+        </div>
+
+        <p class="section-label">
+          WebDAV 账号备份
+        </p>
+        <div class="settings-card">
+          <AccountBackup
+            :ready="encryptionReady"
+            @restored="refreshRestoredAccounts"
+          />
         </div>
 
         <p class="section-label">
@@ -185,14 +229,15 @@
         <div class="settings-card">
           <button
             class="settings-row settings-row--interactive"
-            @click="onLogout"
+            :disabled="loggingOut"
+            @click="emit('logout')"
           >
             <div class="sr-left">
               <div class="sr-icon sr-icon--danger">
                 🚪
               </div>
               <div class="sr-label sr-label--danger">
-                退出登录
+                {{ loggingOut ? '退出中…' : '退出登录' }}
               </div>
             </div>
             <div class="sr-right">
@@ -238,39 +283,89 @@
 </template>
 
 <script setup>
+import AppleLoginRetry from './AppleLoginRetry.vue'
+import { useAppleLoginRetry } from '../composables/useAppleLoginRetry.js'
 /* global __APP_VERSION__ */
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useAppStore } from '@/stores/app'
 import { useAppleAccountManager } from '../composables/useAppleAccountManager.js'
+import AccountBackup from './AccountBackup.vue'
 import MobileInput from './MobileInput.vue'
 import MobileButton from './MobileButton.vue'
+import InfoHint from './InfoHint.vue'
+import RetryNote from './RetryNote.vue'
+import StatusDot from './StatusDot.vue'
+import { useConnectivity } from '../composables/useConnectivity.js'
+import { OFFLINE_ERROR } from '../utils/connectivity.js'
+import { clearDraft, hydrate, pick, writeDraft } from '../utils/formDraft.js'
 import {
   listAppleAccounts,
   deleteAppleAccount,
   saveAppleAccount,
+  loadAppleAccount,
   isUnlocked,
 } from '../utils/credentials.js'
 import { Store } from '../utils/appleApi.js'
+import { Confirm } from './MobileConfirm.vue'
 import { Toast } from './MobileToast.vue'
+import { describeLoginFailure, loginFailureText } from '../utils/loginFailureDetail.js'
+import { identifyStoreRegion, formatRegionLabel } from '../utils/regionIdentity.js'
+import {
+  forgetDefaultAccount,
+  readDefaultAccount,
+  writeDefaultAccount,
+} from '../utils/accountSelection.js'
 import { useDark } from '../composables/useDark'
 
+defineProps({ loggingOut: Boolean })
 const emit = defineEmits(['logout', 'navigate-to-appearance'])
 const appStore = useAppStore()
 const { darkModeLabel } = useDark()
+const { retry, start: startLogin, cancel: cancelLogin } = useAppleLoginRetry()
 const accountManager = useAppleAccountManager()
 const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'dev'
 
 const encryptionReady = ref(false)
+const encryptionError = ref('')
 const appleEmails = ref([])
-const showAddForm = ref(false)
+const ADD_DRAFT = 'settings-add-account'
+// 只记住邮箱：Apple 密码与二次验证码不进任何持久存储，只存在于本页内存里。
+const savedDraft = hydrate({ email: '' }, ADD_DRAFT)
+// 刷新或离线重进设置页时，把已填的邮箱还原并展开表单
+const showAddForm = ref(Boolean(savedDraft.email))
+const { online } = useConnectivity()
+const offline = computed(() => !online.value)
+const accountRegions = ref({})
+const defaultEmail = ref('')
+const defaultFeedback = ref({ email: '', phase: 'idle', text: '' })
+const deletingEmail = ref('')
 const addForm = reactive({
-  email: '',
+  email: savedDraft.email,
   password: '',
   mfa: '',
   needsMfa: false,
   verifying: false,
-  error: ''
+  error: '',
+  retryable: false,
+  offline: false
 })
+
+watch(() => addForm.email, () => {
+  writeDraft(ADD_DRAFT, pick(addForm, ['email']))
+})
+
+function regionText(email) {
+  return formatRegionLabel(accountRegions.value[email])
+}
+
+function defaultButtonText(email) {
+  const feedback = defaultFeedback.value
+  if (feedback.email === email && feedback.phase === 'saving') return '处理中'
+  if (feedback.email === email && feedback.phase === 'error') return '设置失败'
+  if (feedback.email === email && feedback.phase === 'success') return '已设为默认'
+  if (defaultEmail.value === email) return '已是默认'
+  return '设为默认'
+}
 
 async function refreshAccounts() {
   try {
@@ -278,18 +373,60 @@ async function refreshAccounts() {
   } catch {
     appleEmails.value = []
   }
+  defaultEmail.value = readDefaultAccount(localStorage)
+  const regions = {}
+  for (const email of appleEmails.value) {
+    try {
+      const creds = await loadAppleAccount(email)
+      regions[email] = creds?.region || ''
+    } catch {
+      regions[email] = ''
+    }
+  }
+  accountRegions.value = regions
+}
+
+function onSetDefault(email) {
+  defaultFeedback.value = { email, phase: 'saving', text: '处理中' }
+  try {
+    defaultEmail.value = writeDefaultAccount(email, appleEmails.value, localStorage)
+    defaultFeedback.value = { email, phase: 'success', text: '已设为默认' }
+  } catch {
+    defaultFeedback.value = { email, phase: 'error', text: '设置失败' }
+  }
+}
+
+async function refreshRestoredAccounts() {
+  await accountManager.refreshAccounts()
+  await refreshAccounts()
 }
 
 async function refreshState() {
-  await accountManager.refreshState()
-  encryptionReady.value = isUnlocked()
-  if (encryptionReady.value) await refreshAccounts()
+  encryptionError.value = ''
+  try {
+    await accountManager.refreshState()
+    encryptionReady.value = isUnlocked()
+    if (encryptionReady.value) await refreshAccounts()
+  } catch {
+    encryptionError.value = '无法初始化本地凭据加密'
+  }
 }
 
 async function onDeleteAccount(email) {
-  if (!confirm(`删除 ${email}？`)) return
-  await deleteAppleAccount(email)
-  await refreshAccounts()
+  if (deletingEmail.value) return
+  deletingEmail.value = email
+  try {
+    if (!await Confirm.show({ title: '删除账号', message: `删除 ${email}？`, type: 'danger' })) return
+    await deleteAppleAccount(email)
+    forgetDefaultAccount(email, localStorage)
+    await refreshRestoredAccounts()
+    await refreshAccounts()
+    Toast.success('Apple 账号已删除')
+  } catch {
+    Toast.error('无法删除本地账号，请重试')
+  } finally {
+    deletingEmail.value = ''
+  }
 }
 
 function resetAddForm() {
@@ -300,59 +437,101 @@ function resetAddForm() {
   addForm.needsMfa = false
   addForm.verifying = false
   addForm.error = ''
+  addForm.retryable = false
+  addForm.offline = false
+  clearDraft(ADD_DRAFT)
 }
 
 async function onAddAccount() {
+  if (addForm.verifying) return
+  if (offline.value) {
+    addForm.error = OFFLINE_ERROR
+    addForm.offline = true
+    addForm.retryable = true
+    return
+  }
+  const login = startLogin()
   addForm.error = ''
+  addForm.offline = false
+  addForm.retryable = false
   addForm.verifying = true
   try {
     const store = new Store()
-    const result = await store.authenticate(addForm.email, addForm.password, addForm.mfa || '')
+    const result = await store.authenticate(addForm.email, addForm.password, addForm.mfa || '', {
+      signal: login.signal,
+    })
 
+    login.signal.throwIfAborted()
     if (result._state !== 'success') {
-      const msg = result.customerMessage || ''
-      const ft = result.failureType || ''
-      const isMfaRequired =
-        msg.includes('验证码') || msg.includes('verification') ||
-        msg.includes('two-factor') || msg.includes('two step') ||
-        ft === '-5000'
-
-      if (isMfaRequired) {
+      // `-5000` is a credentials answer, not a code prompt. Only Apple's
+      // needsMfa flag (or the classified mfa kind) opens the code field.
+      const detail = describeLoginFailure(result)
+      const detailText = loginFailureText(result)
+      if (result.needsMfa || detail.kind === 'mfa') {
         addForm.needsMfa = true
-        const hasMfaCode = addForm.mfa && addForm.mfa.trim() !== ''
-        addForm.error = hasMfaCode
-          ? '验证码不正确，请确认后重试'
-          : '此账号需要二次验证码。Apple 已将验证码推送至您的受信任设备，请输入后点击“验证并添加”'
+        addForm.error = addForm.mfa && addForm.mfa.trim() !== ''
+          ? '需要验证码：验证码不正确，请核对受信任设备上的新验证码后重新提交'
+          : '需要验证码：此账号需要二次验证码，Apple 已将验证码推送至您的受信任设备，请输入后点击“验证并添加”'
+        // 验证码错误可以改用新码重试
+        addForm.retryable = true
+      } else if (detail.kind === 'unknown') {
+        addForm.error = (result.customerMessage || 'Apple 登录失败，请核对账号信息后重试')
+          .replace(/[。.!！]+$/, '')
+        // 上游/网络的临时失败值得再试一次，账号密码错误不值得
+        addForm.retryable = ['temporary', 'network'].includes(result.loginFailure)
       } else {
-        addForm.error = msg || `登录失败: ${ft || '未知错误'}`
+        addForm.error = detailText
+        addForm.retryable = false
       }
       return
     }
 
-    await saveAppleAccount({
-      email: addForm.email,
-      password: addForm.password,
-      dsPersonId: result.dsPersonId,
-      passwordToken: result.passwordToken,
-      region: result.region || 'US',
+    const identified = identifyStoreRegion({
+      accountInfo: result.accountInfo,
+      headerRegion: result.region,
     })
+    try {
+      await saveAppleAccount({
+        email: addForm.email,
+        password: addForm.password,
+        dsPersonId: result.dsPersonId,
+        passwordToken: result.passwordToken,
+        region: identified.region || result.region || '',
+      })
+    } catch {
+      // Apple accepted the login but the browser refused to store it; saying
+      // "added" here would promise an account that will not be there later.
+      addForm.error = '账号验证成功，但浏览器无法保存（存储空间不足或被禁用），请清理空间后重试'
+      addForm.retryable = false
+      return
+    }
 
     resetAddForm()
-    await refreshAccounts()
+    await refreshRestoredAccounts()
     Toast.success('Apple 账号已添加')
   } catch (e) {
-    addForm.error = e.message || '验证失败'
+    if (login.signal.aborted) {
+      addForm.error = '已取消 Apple 登录'
+    } else if (e.offline || e.code === 'network') {
+      addForm.error = OFFLINE_ERROR
+      addForm.offline = true
+      addForm.retryable = true
+    } else {
+      addForm.error = (e.message || '验证失败').replace(/[。.!！]+$/, '')
+      addForm.retryable = Boolean(e.network)
+    }
   } finally {
     addForm.verifying = false
   }
 }
 
-async function onLogout() {
-  if (!confirm('确认退出登录？')) return
-  await appStore.logoutAdmin()
-  Toast.success('已退出登录')
-  emit('logout')
-}
+// 网络恢复后自动重试被离线拦下的添加账号
+watch(online, (isOnline, wasOnline) => {
+  if (isOnline && !wasOnline && addForm.offline && !addForm.verifying) {
+    addForm.offline = false
+    onAddAccount()
+  }
+})
 
 onMounted(async () => {
   await refreshState()
@@ -520,6 +699,10 @@ onMounted(async () => {
   background: var(--color-bg-tag);
 }
 
+.sr-copy-block {
+  min-width: 0;
+}
+
 .sr-label {
   overflow: hidden;
   color: var(--color-text);
@@ -527,6 +710,11 @@ onMounted(async () => {
   font-weight: 500;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.sr-region {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-caption);
 }
 
 .sr-label--brand {
@@ -538,8 +726,7 @@ onMounted(async () => {
   color: var(--color-danger);
 }
 
-.sr-copy,
-.form-hint {
+.sr-copy {
   margin: var(--space-1) 0 0;
   color: var(--color-text-muted);
   font-size: var(--font-size-caption);
@@ -547,6 +734,9 @@ onMounted(async () => {
 }
 
 .sr-status {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
   margin: var(--space-2) 0 0;
   font-size: var(--font-size-caption);
   font-weight: 600;
@@ -567,17 +757,41 @@ onMounted(async () => {
 }
 
 .sr-btn {
-  width: 28px;
-  height: 28px;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  /* 视觉 36px，::before 把命中区域撑到 44px */
+  width: 36px;
+  height: 36px;
+  margin: -4px -4px -4px 0;
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
   background: var(--color-surface);
   color: var(--color-text-muted);
   font-size: 12px;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.sr-btn::before {
+  content: '';
+  position: absolute;
+  inset: -4px;
 }
 
 .sr-btn--delete {
   color: var(--color-danger);
+}
+
+.sr-btn--default {
+  width: auto;
+  padding: 0 8px;
+  color: var(--color-text);
+  font-size: var(--font-size-caption);
+}
+
+.sr-btn--default:disabled {
+  color: var(--color-text-muted);
 }
 
 .add-account-form {
@@ -593,12 +807,6 @@ onMounted(async () => {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-}
-
-.form-error {
-  margin: 0;
-  color: var(--color-danger);
-  font-size: var(--font-size-label);
 }
 
 .dark .settings-page__fixed {
