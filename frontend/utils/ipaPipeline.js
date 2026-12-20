@@ -2,6 +2,7 @@
 // WASM patch → multipart upload to R2 → return asset_id for OTA install.
 
 import { Store } from './appleApi.js'
+import { withApple2042Recovery } from './appleSessionRecovery.js'
 import { uploadMultipart } from './r2Upload.js'
 import * as wakeLock from './wakeLock.js'
 
@@ -170,11 +171,33 @@ export async function runPipeline({
   let authInfo = null
   let licenseDone = false
 
+  async function authenticate(code) {
+    const auth = await store.authenticate(email, applePassword, code)
+    if (auth._state !== 'success' || !auth.dsPersonId || !auth.passwordToken) {
+      const err = new Error(auth.customerMessage || `Apple 登录失败: ${auth.failureType || '会话信息不完整'}`)
+      err.appleResult = auth
+      throw err
+    }
+    authInfo = { dsPersonId: auth.dsPersonId, passwordToken: auth.passwordToken }
+    await onAuthUpdated?.({ ...authInfo, region: auth.region })
+  }
+
+  async function recoverAuthorization() {
+    stage('apple-auth', 0.02, 'Apple 授权已失效（2042），正在重新登录…')
+    if (!applePassword) throw new Error('浏览器中没有可用的账号密码')
+    await authenticate('')
+  }
+
+  const ensureLicense = () => withApple2042Recovery(
+    () => store.ensureLicense(appIdentifier, appVerId, authInfo),
+    recoverAuthorization,
+  )
+
   // Phase 1: Try reusing saved tokens via a quick ensureLicense probe.
   if (savedAuth?.dsPersonId && savedAuth?.passwordToken) {
     stage('apple-auth', 0.02, '尝试验证已保存的登录状态…')
     authInfo = { dsPersonId: savedAuth.dsPersonId, passwordToken: savedAuth.passwordToken }
-    const probe = await store.ensureLicense(appIdentifier, appVerId, authInfo)
+    const probe = await ensureLicense()
     if (probe._state === 'success' || probe.failureType === '2034') {
       licenseDone = true
       stage('apple-auth', 0.05, '登录状态有效 ✓')
@@ -186,29 +209,13 @@ export async function runPipeline({
   // Phase 2: Fresh authentication
   if (!authInfo) {
     stage('apple-auth', 0, 'Apple ID 登录中…')
-    const auth = await store.authenticate(email, applePassword, mfa)
-    if (auth._state !== 'success') {
-      const err = new Error(auth.customerMessage || `Apple 登录失败: ${auth.failureType || ''}`)
-      err.appleResult = auth
-      throw err
-    }
-    authInfo = {
-      dsPersonId: auth.dsPersonId,
-      passwordToken: auth.passwordToken,
-    }
-    if (onAuthUpdated) {
-      onAuthUpdated({
-        dsPersonId: auth.dsPersonId,
-        passwordToken: auth.passwordToken,
-        region: auth.region,
-      })
-    }
+    await authenticate(mfa)
   }
 
   // Phase 3: ensureLicense (buyProduct)
   if (!licenseDone) {
     stage('apple-license', 0.05, '确认 license（buyProduct）…')
-    const license = await store.ensureLicense(appIdentifier, appVerId, authInfo)
+    const license = await ensureLicense()
     if (license._state !== 'success' && license.failureType !== '2034') {
       const err = new Error(license.customerMessage || '该应用可能尚未购买，请先到 App Store 完成购买')
       err.purchaseRequired = true
@@ -218,7 +225,10 @@ export async function runPipeline({
   }
 
   stage('apple-download', 0.1, '获取下载 URL（downloadProduct）…')
-  const dl = await store.downloadProduct(appIdentifier, appVerId, authInfo)
+  const dl = await withApple2042Recovery(
+    () => store.downloadProduct(appIdentifier, appVerId, authInfo),
+    recoverAuthorization,
+  )
   if (dl._state !== 'success') {
     throw new Error(dl.customerMessage || `downloadProduct 失败: ${dl.failureType || ''}`)
   }
