@@ -352,20 +352,22 @@ async function onAddAccount() {
   addForm.verifying = true
   try {
     const store = new Store()
-    const result = await store.authenticate(addForm.email, addForm.password, addForm.mfa || '', login)
+    const result = await store.authenticate(addForm.email, addForm.password, addForm.mfa || '', {
+      signal: login.signal,
+    })
 
     login.signal.throwIfAborted()
     if (result._state !== 'success') {
-      const msg = result.customerMessage || ''
-      const ft = result.failureType || ''
-      if (result.loginFailure === 'mfa') {
+      // The Apple answer already carries a message written for the user; the
+      // MFA branch only adds what to do next.
+      if (result.needsMfa) {
         addForm.needsMfa = true
-        const hasMfaCode = addForm.mfa && addForm.mfa.trim() !== ''
-        addForm.error = hasMfaCode
+        addForm.error = addForm.mfa && addForm.mfa.trim() !== ''
           ? '验证码不正确，请确认后重试'
           : '此账号需要二次验证码。Apple 已将验证码推送至您的受信任设备，请输入后点击“验证并添加”'
       } else {
-        addForm.error = msg || `登录失败: ${ft || '未知错误'}`
+        addForm.error = (result.customerMessage || 'Apple 登录失败，请核对账号信息后重试')
+          .replace(/[。.!！]+$/, '')
       }
       return
     }
@@ -382,7 +384,9 @@ async function onAddAccount() {
     await refreshRestoredAccounts()
     Toast.success('Apple 账号已添加')
   } catch (e) {
-    addForm.error = login.signal.aborted ? '已取消 Apple 登录' : (e.message || '验证失败').replace(/[。.!！]+$/, '')
+    addForm.error = login.signal.aborted
+      ? '已取消 Apple 登录'
+      : (e.message || '验证失败').replace(/[。.!！]+$/, '')
   } finally {
     addForm.verifying = false
   }

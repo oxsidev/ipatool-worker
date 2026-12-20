@@ -429,7 +429,14 @@ export async function handleUploadComplete(
   await saveUploadRecord(env, record)
 
   const linkSegment = await buildLinkSegment(env, assetId, Date.now())
-  return jsonResponse({ ok: true, assetId, linkSegment, size: record.size, stage: 'ready' })
+  return jsonResponse({
+    ok: true,
+    assetId,
+    linkSegment,
+    segment: linkSegment,
+    size: record.size,
+    stage: 'ready',
+  })
 }
 
 export async function handleUploadAbort(req: Request, env: Env): Promise<Response> {

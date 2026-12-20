@@ -173,7 +173,7 @@ export async function uploadMultipart({
   }
   assertUploadedSize({ declared: size, stored: data?.size })
 
-  return { assetId: data?.assetId || assetId, linkSegment: data?.linkSegment }
+  return { assetId: data?.assetId || assetId, linkSegment: data?.linkSegment || data?.segment }
 }
 
 async function abortUpload(uploadId, key, fetchImpl = fetch) {
