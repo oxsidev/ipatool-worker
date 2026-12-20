@@ -13,6 +13,7 @@ import '@radix-ui/colors/amber-dark.css'
 import '@radix-ui/colors/grass.css'
 import '@radix-ui/colors/grass-dark.css'
 
+import { reportUnexpectedError } from './utils/requestFeedback.js'
 import App from './App.vue'
 import './tokens.css'
 import './style.css'
@@ -20,5 +21,13 @@ import './style.css'
 const app = createApp(App)
 const pinia = createPinia()
 
-app.use(pinia)
-app.mount('#app')
+app.config.errorHandler = reportUnexpectedError
+window.addEventListener('error', reportUnexpectedError)
+window.addEventListener('unhandledrejection', reportUnexpectedError)
+
+try {
+  app.use(pinia)
+  app.mount('#app')
+} catch {
+  reportUnexpectedError()
+}

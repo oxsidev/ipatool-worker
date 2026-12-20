@@ -33,6 +33,12 @@
 
     <div class="home-page__results">
       <div class="home-page__results-inner px-5">
+        <p
+          v-if="searchError"
+          role="alert"
+        >
+          {{ searchError }}
+        </p>
         <!-- 搜索结果计数 -->
         <p
           v-if="searchResults.length > 0 && !searching"
@@ -277,7 +283,7 @@ import MobileButton from './MobileButton.vue'
 import ProgressBar from './ProgressBar.vue'
 import { useAppleAccountManager } from '../composables/useAppleAccountManager.js'
 import { runPipeline } from '../utils/ipaPipeline.js'
-import { searchApps } from '../utils/appleApi.js'
+import { lookupApp, searchApps } from '../utils/appleApi.js'
 import { Search } from './icons.js'
 
 defineEmits(['navigate-settings'])
@@ -301,6 +307,7 @@ const purchaseMessage = ref('')
 // 搜索状态
 const searchQuery = ref('')
 const searching = ref(false)
+const searchError = ref('')
 const searchResults = ref([])
 
 // 构建 accountRegions 供 AccountSelector 显示
@@ -360,17 +367,16 @@ function handleSearch() {
 
 async function doSearch(term) {
   searching.value = true
+  searchError.value = ''
   searchResults.value = []
   try {
     if (/^\d+$/.test(term)) {
-      const resp = await fetch(`https://itunes.apple.com/lookup?id=${term}&country=${currentRegion.value}`)
-      const json = await resp.json()
-      searchResults.value = json.results || []
+      searchResults.value = await lookupApp(term, currentRegion.value)
     } else {
       searchResults.value = await searchApps(term, currentRegion.value, 12)
     }
   } catch (e) {
-    console.error('Search failed:', e)
+    searchError.value = e.message || 'Apple 搜索失败，请稍后重试'
     searchResults.value = []
   } finally {
     searching.value = false

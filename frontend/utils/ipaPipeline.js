@@ -176,7 +176,7 @@ export async function runPipeline({
     const auth = await store.authenticate(email, applePassword, code, login)
     login?.signal?.throwIfAborted()
     if (auth._state !== 'success' || !auth.dsPersonId || !auth.passwordToken) {
-      const err = new Error(auth.customerMessage || `Apple 登录失败: ${auth.failureType || '会话信息不完整'}`)
+      const err = new Error(auth.customerMessage || 'Apple 登录失败，请检查账号和登录状态')
       err.appleResult = auth
       throw err
     }
@@ -219,9 +219,8 @@ export async function runPipeline({
     stage('apple-license', 0.05, '确认 license（buyProduct）…')
     const license = await ensureLicense()
     if (license._state !== 'success' && license.failureType !== '2034') {
-      const err = new Error(license.customerMessage || '该应用可能尚未购买，请先到 App Store 完成购买')
+      const err = new Error('该应用可能尚未购买，请先到 App Store 完成购买')
       err.purchaseRequired = true
-      err.appleResult = license
       throw err
     }
   }
@@ -232,7 +231,7 @@ export async function runPipeline({
     recoverAuthorization,
   )
   if (dl._state !== 'success') {
-    throw new Error(dl.customerMessage || `downloadProduct 失败: ${dl.failureType || ''}`)
+    throw new Error('Apple 未返回可用的下载信息，请检查授权或稍后重试')
   }
   const songList0 = dl.songList?.[0]
   if (!songList0) throw new Error('downloadProduct 返回空 songList')
