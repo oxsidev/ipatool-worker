@@ -215,6 +215,8 @@ export async function runPipeline({
     const auth = await store.authenticate(email, applePassword, code, login)
     login?.signal?.throwIfAborted()
     if (auth._state !== 'success' || !auth.dsPersonId || !auth.passwordToken) {
+      // Keep the reliability layer's failure classification reachable from the
+      // UI (mfa / locked / credentials), on top of the staged PipelineError.
       throw new PipelineError(
         'authorize',
         auth.customerMessage || `Apple 登录失败: ${auth.failureType || '会话信息不完整'}`,

@@ -1,3 +1,4 @@
+import { errorResponse } from './errors'
 import { handleWebDav } from './webdav'
 import { getSessionId, handleLogin, handleLogout, handleWhoami, requireSession } from './auth'
 import { handleWisp } from './wisp'
@@ -36,16 +37,11 @@ export default {
       const resp = await route(request, env, ctx, url, path)
       const isInstallPage = /^\/i\/[^/]+$/.test(path)
       return isInstallPage ? applyInstallPageHeaders(resp) : applySecurityHeaders(resp)
-    } catch (err) {
-      console.error('unhandled error:', err)
-      // Errors are per-route and already staged; this is the last resort. No
-      // internal message, stack, or request detail leaks to the client.
-      return applySecurityHeaders(
-        new Response(JSON.stringify({ error: 'internal error' }), {
-          status: 500,
-          headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
-        })
-      )
+    } catch {
+      // Last resort; errors are per-route and already staged. The client gets a
+      // fixed code + message, never an internal message or stack.
+      console.error('Unhandled Worker request error')
+      return applySecurityHeaders(errorResponse('unknown'))
     }
   },
 

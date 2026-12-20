@@ -196,6 +196,6 @@ describe('router', () => {
     expect(resp.status).toBe(500)
     const text = await resp.text()
     expect(text).not.toContain('secret-path-42')
-    expect(JSON.parse(text)).toEqual({ error: 'internal error' })
+    expect(JSON.parse(text)).toEqual({ code: 'unknown', error: 'internal error' })
   })
 })

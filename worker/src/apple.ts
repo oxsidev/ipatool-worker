@@ -11,9 +11,10 @@
 //
 // Hard-coded constraints:
 //   - host must match APPLE_HOST_ALLOWLIST
-//   - response body is streamed back; Worker does not log payload
+//   - response body is returned in the proxy envelope; Worker does not log payload
 //   - rate-limited via the same 5/15min/IP gate as login (defence in depth)
 
+import { errorResponse } from './errors'
 import type { Env } from './types'
 import { compileHostAllowlist, isHostAllowed } from './wisp-allowlist'
 import { signForSession } from './sap/setup'
@@ -83,7 +84,7 @@ export async function handleAppleProxy(req: Request, env: Env, sessionId?: strin
   const allowlist = compileHostAllowlist(env)
   const target = isHttpsAppleUrl(body.url, allowlist)
   if (!target) {
-    return jsonResponse({ error: 'host not allowed', url: body.url }, { status: 403 })
+    return jsonResponse({ error: 'host not allowed' }, { status: 403 })
   }
 
   const method = (body.method || 'GET').toUpperCase()
@@ -121,7 +122,6 @@ export async function handleAppleProxy(req: Request, env: Env, sessionId?: strin
         {
           error: 'sap unavailable',
           step: failure.step || 'sign',
-          message: failure.message,
           hint: 'SAP signature could not be produced; see Worker logs',
         },
         { status: 502 }
@@ -155,38 +155,33 @@ export async function handleAppleProxy(req: Request, env: Env, sessionId?: strin
   // POST/PUT keep manual redirect to let caller handle auth redirects.
   const redirectMode = (method === 'GET' || method === 'HEAD') ? 'follow' : 'manual'
 
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 8_000)
   let upstream: Response
+  let buf: Uint8Array
   try {
     upstream = await fetch(target.toString(), {
       method,
       headers,
-      body: signedBody,
+      body: signedBody ?? (bodyBytes && toArrayBuffer(bodyBytes)),
       redirect: redirectMode,
+      signal: controller.signal,
     })
-  } catch (err) {
-    return jsonResponse(
-      { error: 'upstream fetch failed', message: (err as Error).message },
-      { status: 502 }
-    )
+    buf = new Uint8Array(await upstream.arrayBuffer())
+  } catch {
+    const code = controller.signal.aborted ? 'timeout' : 'network'
+    console.warn('Apple API transport failure', code)
+    return errorResponse(code)
+  } finally {
+    clearTimeout(timer)
   }
 
   const upstreamHeaders: Record<string, string> = {}
-  upstream.headers.forEach((v, k) => {
-    upstreamHeaders[k] = v
-  })
-  const buf = new Uint8Array(await upstream.arrayBuffer())
-  let bodyB64 = ''
-  const chunk = 0x8000
-  let s = ''
-  for (let i = 0; i < buf.byteLength; i += chunk) {
-    s += String.fromCharCode.apply(null, Array.from(buf.subarray(i, i + chunk)))
-  }
-  bodyB64 = btoa(s)
-
+  upstream.headers.forEach((value, name) => { upstreamHeaders[name] = value })
   return jsonResponse({
     status: upstream.status,
     headers: upstreamHeaders,
-    body: bodyB64,
+    body: toBase64(buf),
     finalUrl: target.toString(),
   })
 }
