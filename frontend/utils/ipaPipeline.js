@@ -313,7 +313,7 @@ export async function runPipeline({
   })
 
   stage('upload', 0.7, '上传到 R2…')
-  const { assetId } = await runStage('upload', () =>
+  const { assetId, linkSegment } = await runStage('upload', () =>
     uploadMultipart({
       bytes: patched,
       bundleId,
@@ -332,9 +332,10 @@ export async function runPipeline({
   const assetLinks = await runStage('link', () => {
     if (!assetId) throw new Error('缺少 asset id，未生成安装链接')
     const origin = location.origin
-    const manifestUrl = `${origin}/m/${assetId}.plist`
+    const segment = linkSegment || assetId
+    const manifestUrl = `${origin}/m/${segment}.plist`
     return {
-      installUrl: `${origin}/i/${assetId}`,
+      installUrl: `${origin}/i/${segment}`,
       manifestUrl,
       itmsServicesUrl: `itms-services://?action=download-manifest&url=${encodeURIComponent(manifestUrl)}`,
     }

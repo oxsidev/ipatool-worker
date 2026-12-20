@@ -36,7 +36,8 @@ async function listAllAssets(env: Env): Promise<AssetEntry[]> {
       const raw = await env.KV.get(k.name)
       if (!raw) continue
       try {
-        const meta = JSON.parse(raw) as AssetMetadata
+        const meta = JSON.parse(raw) as AssetMetadata | null
+        if (!meta?.r2Key || !Number.isFinite(meta.uploadedAt)) continue
         out.push({ assetId: id, meta })
       } catch {}
     }
@@ -52,26 +53,26 @@ async function listAllAssets(env: Env): Promise<AssetEntry[]> {
 // many objects.
 const R2_BULK_DELETE_LIMIT = 1000
 
-async function deleteAssetsBulk(env: Env, entries: AssetEntry[]): Promise<void> {
-  if (entries.length === 0) return
-  // R2 batch delete (chunked).
-  const r2Keys = entries.map((e) => e.meta.r2Key)
-  for (let i = 0; i < r2Keys.length; i += R2_BULK_DELETE_LIMIT) {
-    const slice = r2Keys.slice(i, i + R2_BULK_DELETE_LIMIT)
+async function deleteAssetsBulk(env: Env, entries: AssetEntry[]): Promise<AssetEntry[]> {
+  const deleted: AssetEntry[] = []
+  for (let i = 0; i < entries.length; i += R2_BULK_DELETE_LIMIT) {
+    const batch = entries.slice(i, i + R2_BULK_DELETE_LIMIT)
     try {
-      await env.R2.delete(slice)
+      await env.R2.delete(batch.map(entry => entry.meta.r2Key))
     } catch (err) {
       console.warn('R2 bulk delete failed:', err)
+      continue
     }
+    await Promise.all(batch.map(async (entry) => {
+      try {
+        await env.KV.delete(`asset:${entry.assetId}`)
+        deleted.push(entry)
+      } catch (err) {
+        console.warn(`KV delete asset:${entry.assetId} failed:`, err)
+      }
+    }))
   }
-  // KV has no bulk delete — issue all deletes in parallel.
-  await Promise.all(
-    entries.map((e) =>
-      env.KV.delete(`asset:${e.assetId}`).catch((err) => {
-        console.warn(`KV delete asset:${e.assetId} failed:`, err)
-      })
-    )
-  )
+  return deleted
 }
 
 /**
@@ -116,12 +117,12 @@ export async function runScheduledCleanup(env: Env, now: Date = new Date()): Pro
   const cutoff = beijing0300CutoffUtcMs(now)
   const all = await listAllAssets(env)
   const victims = all.filter((e) => e.meta.uploadedAt < cutoff)
-  await deleteAssetsBulk(env, victims)
+  const deleted = await deleteAssetsBulk(env, victims)
   console.log(
     `scheduled cleanup: cutoff=${new Date(cutoff).toISOString()} ` +
-      `scanned=${all.length} deleted=${victims.length}`
+      `scanned=${all.length} deleted=${deleted.length}`
   )
-  return victims.length
+  return deleted.length
 }
 
 /**
@@ -131,7 +132,7 @@ export async function runScheduledCleanup(env: Env, now: Date = new Date()): Pro
  */
 export async function ensureCapacity(env: Env): Promise<{ used: number; deleted: number }> {
   const all = await listAllAssets(env)
-  let used = all.reduce((acc, e) => acc + (e.meta.size || 0), 0)
+  const used = all.reduce((acc, e) => acc + (e.meta.size || 0), 0)
   const threshold = QUOTA_BYTES * CAPACITY_THRESHOLD_FRACTION
   const target = QUOTA_BYTES * CAPACITY_TARGET_FRACTION
   if (used <= threshold) return { used, deleted: 0 }
@@ -140,15 +141,17 @@ export async function ensureCapacity(env: Env): Promise<{ used: number; deleted:
   // delete them in a single R2 batch call.
   all.sort((a, b) => a.meta.uploadedAt - b.meta.uploadedAt)
   const victims: AssetEntry[] = []
+  let projected = used
   for (const entry of all) {
-    if (used <= target) break
+    if (projected <= target) break
     victims.push(entry)
-    used -= entry.meta.size || 0
+    projected -= entry.meta.size || 0
   }
-  await deleteAssetsBulk(env, victims)
+  const deleted = await deleteAssetsBulk(env, victims)
+  const remaining = deleted.reduce((total, entry) => total - (entry.meta.size || 0), used)
   console.log(
-    `capacity cleanup: deleted=${victims.length} used_after=${used} ` +
+    `capacity cleanup: deleted=${deleted.length} used_after=${remaining} ` +
       `threshold=${threshold.toFixed(0)} target=${target.toFixed(0)}`
   )
-  return { used, deleted: victims.length }
+  return { used: remaining, deleted: deleted.length }
 }

@@ -84,7 +84,7 @@ function meta(overrides: Partial<AssetMetadata> = {}): AssetMetadata {
 }
 
 describe('install routes: signed links', () => {
-  it('serves a manifest for a valid signed link and points /d/ at a fresh signature', async () => {
+  it('serves a manifest for a valid signed link and points /d/ at the same signed capability', async () => {
     const store = makeStore({ [NEW_ID]: meta() })
     const env = fakeEnv(store)
     const segment = await buildLinkSegment(env, NEW_ID, Date.now())
@@ -240,4 +240,33 @@ describe('install routes: download integrity', () => {
     expect(resp.status).toBe(502)
     expect(await resp.text()).toBe('Bad Gateway')
   })
+})
+
+it('allows signed OTA range requests beyond the legacy budget and validates byte ranges', async () => {
+  const body = new Uint8Array([1, 2, 3])
+  const asset = meta({ size: body.length })
+  const store = makeStore({ [NEW_ID]: asset })
+  const env = fakeEnv(store)
+  const segment = await buildLinkSegment(env, NEW_ID, Date.now())
+  const url = new URL(`https://example.workers.dev/d/${segment}.ipa`)
+  env.R2 = {
+    head: async () => ({ size: body.length }),
+    get: async (_key: string, opts: { range: { offset: number; length: number } }) => {
+      const { offset, length } = opts.range
+      return { size: body.length, range: opts.range, body: new Response(body.slice(offset, offset + length)).body }
+    },
+  } as unknown as R2Bucket
+
+  const head = await handleDownload(new Request(url, { method: 'HEAD' }), env, fakeCtx, url, segment)
+  expect(head.headers.get('content-length')).toBe('3')
+  expect(await head.text()).toBe('')
+  for (let i = 0; i < 21; i++) {
+    const response = await handleDownload(new Request(url, { headers: { range: 'bytes=-2' } }), env, fakeCtx, url, segment)
+    expect(response.status).toBe(206)
+    expect(response.headers.get('content-range')).toBe('bytes 1-2/3')
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(new Uint8Array([2, 3]))
+  }
+  const invalid = await handleDownload(new Request(url, { headers: { range: 'bytes=3-4' } }), env, fakeCtx, url, segment)
+  expect(invalid.status).toBe(416)
+  expect(invalid.headers.get('content-range')).toBe('bytes */3')
 })

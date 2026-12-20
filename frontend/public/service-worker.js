@@ -5,7 +5,7 @@
 // Does NOT cache /apple/proxy, /wisp, /r2, /m, /d, /i — these need fresh
 // network access (Apple TLS sessions, R2 streaming, OTA installd).
 
-const CACHE = 'ipatool-v1'
+const CACHE = 'ipatool-v2'
 const SHELL = ['/']
 
 self.addEventListener('install', (event) => {
@@ -24,13 +24,26 @@ self.addEventListener('activate', (event) => {
   self.clients.claim()
 })
 
-const NETWORK_ONLY_PREFIXES = ['/auth/', '/wisp', '/apple/', '/r2/', '/m/', '/d/', '/i/', '/healthz']
+const NETWORK_ONLY_PREFIXES = ['/auth/', '/api/', '/wisp', '/apple/', '/r2/', '/m/', '/d/', '/i/', '/healthz']
 
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url)
   if (url.origin !== location.origin) return
   if (NETWORK_ONLY_PREFIXES.some((p) => url.pathname.startsWith(p))) return
   if (event.request.method !== 'GET') return
+
+  if (event.request.mode === 'navigate') {
+    event.respondWith(fetch(event.request).then(async response => {
+      if (response.ok && response.type === 'basic') {
+        try {
+          const cache = await caches.open(CACHE)
+          await cache.put('/', response.clone())
+        } catch { /* The online page is still usable. */ }
+      }
+      return response
+    }).catch(async () => (await caches.match('/')) || Response.error()))
+    return
+  }
 
   event.respondWith(
     caches.match(event.request).then((cached) => {

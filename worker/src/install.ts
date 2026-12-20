@@ -11,7 +11,7 @@
 
 import type { Env, AssetMetadata } from './types'
 import { ensureCapacity } from './cleanup'
-import { buildLinkSegment, parseLinkSegment, verifyLink } from './links'
+import { parseLinkSegment, verifyLink } from './links'
 import { ASSET_CACHE_CONTROL, notFound } from './http'
 import { checkRateLimit, clientIdentity } from './ratelimit'
 
@@ -35,42 +35,30 @@ async function loadAsset(env: Env, assetId: string): Promise<AssetMetadata | nul
   }
 }
 
-/** True when the link is well-formed, unexpired, signed and points at a real asset. */
-async function resolveAsset(env: Env, segment: string, nowMs: number): Promise<ResolvedAsset | null> {
-  const parsed = parseLinkSegment(segment)
-  if (!parsed) return null
-  const check = await verifyLink(env, parsed, nowMs)
-  if (!check.ok) return null
-  const meta = await loadAsset(env, parsed.assetId)
-  if (!meta || meta.failed || (meta.status && meta.status !== 'ready')) return null
-  if (!meta.r2Key) return null
-  return { meta, segment }
-}
-
 /**
- * Single entry point for the three public routes: rate limit, resolve, and
- * collapse every miss into one indistinguishable 404.
+ * A verified signed link can be used repeatedly by installd for byte ranges.
+ * Legacy paths retain the per-IP budget before the metadata lookup.
  */
 async function resolveOr404(
   req: Request,
   env: Env,
   segment: string
 ): Promise<ResolvedAsset | Response> {
-  const identity = clientIdentity(req)
-  const misses = await checkRateLimit(env, {
-    scope: 'link-miss',
-    identity,
-    limit: MISS_BUDGET,
-    windowSeconds: MISS_WINDOW_SECONDS,
-  })
-  if (!misses.allowed) {
-    // Same body as a miss, just throttled: an enumerator learns nothing about
-    // the asset, only that it is going too fast.
-    return notFound({ 'retry-after': String(misses.retryAfter) })
+  const parsed = parseLinkSegment(segment)
+  const verified = parsed && (await verifyLink(env, parsed, Date.now())).ok
+  if (!verified || !parsed.signature) {
+    const budget = await checkRateLimit(env, {
+      scope: 'link-miss',
+      identity: clientIdentity(req),
+      limit: MISS_BUDGET,
+      windowSeconds: MISS_WINDOW_SECONDS,
+    })
+    if (!budget.allowed) return notFound({ 'retry-after': String(budget.retryAfter) })
+    if (!verified) return notFound()
   }
-  const resolved = await resolveAsset(env, segment, Date.now())
-  if (!resolved) return notFound()
-  return resolved
+  const meta = await loadAsset(env, parsed.assetId)
+  if (!meta?.r2Key || meta.failed || (meta.status && meta.status !== 'ready')) return notFound()
+  return { meta, segment }
 }
 
 function escapeXml(s: string): string {
@@ -136,14 +124,15 @@ function canonicalIpaFilename(meta: AssetMetadata): string {
   return `${title}@${bundleId}.ipa`
 }
 
-function parseRange(header: string | null): R2GetOptions | null {
-  if (!header) return null
-  const m = header.match(/^bytes=(\d+)-(\d*)$/)
-  if (!m) return {}
-  const start = parseInt(m[1]!, 10)
-  const end = m[2] ? parseInt(m[2]!, 10) : undefined
-  if (!Number.isFinite(start) || start < 0) return {}
-  return { range: end !== undefined ? { offset: start, length: end - start + 1 } : { offset: start } }
+function parseRange(header: string, size: number): R2GetOptions | null {
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header)
+  if (!match || (!match[1] && !match[2]) || size <= 0) return null
+  const start = match[1] ? Number(match[1]) : Math.max(0, size - Number(match[2]))
+  const end = match[1] && match[2] ? Math.min(Number(match[2]), size - 1) : size - 1
+  if (!Number.isSafeInteger(start) || end < start || (match[1] === '' && Number(match[2]) === 0)) {
+    return null
+  }
+  return { range: { offset: start, length: end - start + 1 } }
 }
 
 export async function handleManifest(
@@ -155,19 +144,14 @@ export async function handleManifest(
   const resolved = await resolveOr404(req, env, segment)
   if (resolved instanceof Response) return resolved
   const { meta } = resolved
-  // Re-mint from the asset id only: a manifest may be fetched hours after the
-  // page handed it out, and its /d/ link must still be valid at that point.
-  const parsed = parseLinkSegment(segment)
-  const assetId = parsed ? parsed.assetId : ''
-  const ipaSegment = assetId ? await buildLinkSegment(env, assetId, Date.now()) : segment
-  const ipaUrl = `${url.origin}/d/${ipaSegment}.ipa`
+  const ipaUrl = `${url.origin}/d/${resolved.segment}.ipa`
   const xml = buildManifestPlist({
     ipaUrl,
     bundleId: meta.bundleId,
     version: meta.version,
     title: meta.title,
   })
-  return new Response(xml, {
+  return new Response(req.method === 'HEAD' ? null : xml, {
     headers: {
       'content-type': 'application/xml; charset=utf-8',
       // installd re-fetches this; never let a shared cache keep a stale link.
@@ -187,17 +171,19 @@ export async function handleDownload(
   if (resolved instanceof Response) return resolved
   const { meta } = resolved
 
-  // Treat the start of an OTA download as "the user is installing this app
-  // now". Schedule a background capacity check so storage stays below the
-  // 70% threshold without blocking the install.
-  ctx.waitUntil(
-    ensureCapacity(env).catch((err) => console.warn('ensureCapacity (post-download) failed:', err))
-  )
-
-  const r2Opts = parseRange(req.headers.get('range')) ?? {}
-  let obj: R2ObjectBody | null = null
+  const range = req.method === 'GET' ? req.headers.get('range') : null
+  const opts = range ? parseRange(range, meta.size) : {}
+  if (!opts) {
+    return new Response(null, {
+      status: 416,
+      headers: { 'content-range': `bytes */${meta.size}`, 'cache-control': 'no-store' },
+    })
+  }
+  let obj: R2Object | null
+  let download: R2ObjectBody | null = null
   try {
-    obj = await env.R2.get(meta.r2Key, r2Opts)
+    if (req.method === 'HEAD') obj = await env.R2.head(meta.r2Key)
+    else obj = download = await env.R2.get(meta.r2Key, opts)
   } catch (err) {
     console.error('R2 get failed:', err)
     return new Response('Bad Gateway', {
@@ -212,7 +198,8 @@ export async function handleDownload(
   // Completeness guard: comparing against the recorded size keeps a truncated
   // or stale object from being served as a whole IPA.
   const objectSize = typeof obj.size === 'number' ? obj.size : null
-  if (objectSize !== null && objectSize !== meta.size && !req.headers.get('range')) {
+  if (objectSize !== null && objectSize !== meta.size) {
+    void download?.body.cancel().catch(() => {})
     console.error('asset size mismatch:', { r2Key: meta.r2Key, expected: meta.size, actual: objectSize })
     return new Response('Bad Gateway', {
       status: 502,
@@ -220,7 +207,7 @@ export async function handleDownload(
     })
   }
 
-  if (req.method === 'HEAD') {
+  if (!download) {
     return new Response(null, {
       status: 200,
       headers: {
@@ -240,18 +227,21 @@ export async function handleDownload(
     'cache-control': ASSET_CACHE_CONTROL,
   }
 
-  const ranged = obj.range as { offset: number; length?: number } | undefined
+  ctx.waitUntil(
+    ensureCapacity(env).catch((err) => console.warn('ensureCapacity (post-download) failed:', err))
+  )
+  const ranged = (range ? obj.range : undefined) as { offset: number; length?: number } | undefined
   if (ranged) {
     const start = ranged.offset
     const length = ranged.length ?? meta.size - start
     const end = start + length - 1
     headers['content-range'] = `bytes ${start}-${end}/${meta.size}`
     headers['content-length'] = String(length)
-    return new Response(obj.body, { status: 206, headers })
+    return new Response(download.body, { status: 206, headers })
   }
 
   headers['content-length'] = String(meta.size)
-  return new Response(obj.body, { status: 200, headers })
+  return new Response(download.body, { status: 200, headers })
 }
 
 export async function handleInstallPage(
@@ -287,7 +277,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;margin:0;padding:24
 @media (prefers-color-scheme:dark){.card{background:#1c1c1e}}
 h1{margin:0 0 8px;font-size:22px}
 .meta{font-size:14px;color:#888;margin-bottom:24px}
-.btn{display:block;width:100%;text-align:center;padding:14px 20px;border-radius:10px;background:#0a84ff;color:#fff;text-decoration:none;font-weight:600;font-size:17px}
+.btn{display:block;box-sizing:border-box;width:100%;text-align:center;padding:14px 20px;border-radius:10px;background:#0a84ff;color:#fff;text-decoration:none;font-weight:600;font-size:17px}
 .btn:active{opacity:.8}
 .tip{margin-top:16px;font-size:13px;color:#888;line-height:1.5}
 </style>
@@ -298,11 +288,11 @@ h1{margin:0 0 8px;font-size:22px}
   <div class="meta">版本 ${ver} · ${sizeMb} MB · <code>${bid}</code></div>
   <a class="btn" href="${escapeXml(itms)}">在 iPhone 上安装</a>
   <p class="tip">在 iPhone Safari 中点击上方按钮 → 系统会弹出"是否安装"对话框<br>
-  如果在桌面浏览器，请用 iPhone 扫描页面 URL 二维码后再点击</p>
+  如果在桌面浏览器，请在 iPhone Safari 中打开本页</p>
 </div>
 </body>
 </html>`
-  return new Response(html, {
+  return new Response(req.method === 'HEAD' ? null : html, {
     headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': ASSET_CACHE_CONTROL },
   })
 }

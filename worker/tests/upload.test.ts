@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { Env } from '../src/types'
+import { parseLinkSegment, verifyLink } from '../src/links'
 import {
   StageError,
   buildR2Key,
@@ -175,6 +176,8 @@ describe('reconcileParts', () => {
 describe('upload flow', () => {
   it('walks uploading → uploaded → completing → verify → ready', async () => {
     const { env, kv } = makeEnv()
+    env.INSTALL_TOKEN_SECRET = 'upload test fixture secret'
+    env.INSTALL_LEGACY_LINKS = 'off'
     const size = PART_SIZE + 100
     const { body } = await initUpload(env, size)
     expect(body.partCount).toBe(2)
@@ -212,6 +215,9 @@ describe('upload flow', () => {
     expect(complete.status).toBe(200)
     const done = (await complete.json()) as any
     expect(done).toMatchObject({ ok: true, stage: 'ready', size, assetId: body.assetId })
+    const link = parseLinkSegment(done.linkSegment)!
+    expect(link.assetId).toBe(body.assetId)
+    expect((await verifyLink(env, link, Date.now())).ok).toBe(true)
 
     const asset = JSON.parse(kv.get(`asset:${body.assetId}`)!)
     expect(asset).toMatchObject({ size, status: 'ready', r2Key: body.key })

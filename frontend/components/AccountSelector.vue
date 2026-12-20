@@ -1,5 +1,5 @@
 <template>
-  <div class="acct-sel" :class="{ 'account-select-bar--fused-bottom': accounts.length > 0 }">
+  <div @keydown.esc.stop="closePicker" class="acct-sel" :class="{ 'account-select-bar--fused-bottom': accounts.length > 0 }">
     <!-- No accounts: alert -->
     <div
       v-if="accounts.length === 0"
@@ -13,7 +13,7 @@
           暂无已保存的 Apple 账号
         </div>
         <p class="acct-alert__desc">
-          请先在设置中添加 Apple ID，然后才能下载应用。
+          请先在设置中添加 Apple ID，然后才能下载应用
         </p>
         <MobileButton
           type="primary"
@@ -39,12 +39,14 @@
       </div>
     </div>
 
-    <!-- Multiple accounts: clickable chip with chevron arrow → bottom sheet -->
+    <!-- Shared account dropdown -->
     <button
       v-else
       type="button"
       class="acct-chip acct-chip--clickable"
-      @click="showPicker = true"
+      ref="pickerButton"
+      :aria-expanded="showPicker"
+      @click="showPicker = !showPicker"
     >
       <span class="acct-chip__dot" />
       <div class="acct-chip__content">
@@ -54,70 +56,23 @@
       <span class="acct-chip__arrow" v-html="chevronDownIcon" />
     </button>
 
-    <!-- Bottom Sheet Picker -->
-    <Transition name="sheet-fade">
-      <div
-        v-if="showPicker"
-        class="sheet-overlay"
-        @click.self="showPicker = false"
+    <div v-if="showPicker && accounts.length > 1" class="picker-list">
+      <button
+        v-for="email in accounts"
+        :key="email"
+        type="button"
+        class="picker-item"
+        :class="{ 'picker-item--active': displayEmail === email }"
+        :aria-pressed="displayEmail === email"
+        @click="pickAccount(email)"
       >
-        <Transition name="sheet-slide">
-          <div
-            v-if="showPicker"
-            class="sheet"
-          >
-            <div
-              class="sheet__handle"
-              @click="showPicker = false"
-            />
-            <div class="sheet__header">
-              <div class="sheet__header-info">
-                <h3 class="sheet__title">
-                  选择账号
-                </h3>
-                <p class="sheet__subtitle">
-                  切换下载使用的 Apple ID
-                </p>
-              </div>
-              <button
-                class="sheet__close"
-                @click="showPicker = false"
-              >
-                <SvgIcon
-                  class="w-5 h-5"
-                  :icon="closeIcon"
-                />
-              </button>
-            </div>
-            <div class="sheet__body">
-              <div class="picker-list">
-                <button
-                  v-for="email in accounts"
-                  :key="email"
-                  type="button"
-                  class="picker-item"
-                  :class="{ 'picker-item--active': selectedEmail === email }"
-                  @click="pickAccount(email)"
-                >
-                  <div class="picker-item__left">
-                    <div class="picker-item__radio">
-                      <div
-                        v-if="selectedEmail === email"
-                        class="picker-item__radio-fill"
-                      />
-                    </div>
-                    <div class="picker-item__main">
-                      <span class="picker-item__email">{{ email }}</span>
-                      <span v-if="accountRegions[email]" class="picker-item__region">{{ accountRegions[email] }}</span>
-                    </div>
-                  </div>
-                </button>
-              </div>
-            </div>
-          </div>
-        </Transition>
-      </div>
-    </Transition>
+        <span class="picker-item__main">
+          <span class="picker-item__email">{{ email }}</span>
+          <span v-if="accountRegions[email]" class="picker-item__region">{{ accountRegions[email] }}</span>
+        </span>
+        <span v-if="displayEmail === email" class="picker-item__check" aria-hidden="true">✓</span>
+      </button>
+    </div>
   </div>
 </template>
 
@@ -125,7 +80,6 @@
 import { ref, computed, watch } from 'vue'
 import MobileButton from './MobileButton.vue'
 import SvgIcon from './SvgIcon.vue'
-import closeIcon from '../assets/icons/close.svg?raw'
 import alertTriangleIcon from '../assets/icons/alert-triangle.svg?raw'
 import chevronDownIcon from '../assets/icons/chevron-down.svg?raw'
 
@@ -139,12 +93,14 @@ const emit = defineEmits(['update:modelValue', 'add-account', 'select'])
 
 const selectedEmail = ref(props.modelValue)
 const showPicker = ref(false)
+const pickerButton = ref(null)
 
 const displayEmail = computed(() => selectedEmail.value || props.accounts[0] || '')
 
 watch(() => props.modelValue, (v) => { if (v !== selectedEmail.value) selectedEmail.value = v })
 
 watch(() => props.accounts, (newAccounts) => {
+  if (newAccounts.length <= 1) showPicker.value = false
   if (!selectedEmail.value && newAccounts.length > 0) {
     selectedEmail.value = newAccounts[0]
     emit('update:modelValue', selectedEmail.value)
@@ -157,9 +113,15 @@ watch(() => props.accounts, (newAccounts) => {
   }
 }, { immediate: true })
 
+function closePicker() {
+  if (!showPicker.value) return
+  showPicker.value = false
+  pickerButton.value?.focus()
+}
+
 function pickAccount(email) {
   selectedEmail.value = email
-  showPicker.value = false
+  closePicker()
   emit('update:modelValue', email)
   emit('select', email)
 }
@@ -277,81 +239,10 @@ function pickAccount(email) {
   height: 16px;
 }
 
-/* ═══════════════════════════════════════
-   Bottom Sheet
-   ═══════════════════════════════════════ */
-.sheet-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 1000;
-  background: rgba(0, 0, 0, 0.45);
-  display: flex;
-  align-items: flex-end;
-  justify-content: center;
-}
-.sheet {
-  width: 100%;
-  max-width: 600px;
-  background: var(--color-surface);
-  border-radius: 16px 16px 0 0;
-  max-height: min(70vh, 480px);
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-}
-.sheet__handle {
-  width: 36px;
-  height: 4px;
-  background: var(--color-border-divider, rgba(0,0,0,0.12));
-  border-radius: 2px;
-  margin: 12px auto 8px;
-  flex-shrink: 0;
-  cursor: pointer;
-}
-.sheet__header {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 8px 16px 16px;
-  flex-shrink: 0;
-}
-.sheet__header-info { flex: 1; min-width: 0; }
-.sheet__title {
-  font-size: 17px;
-  font-weight: 600;
-  color: var(--color-text);
-  margin: 0 0 2px;
-}
-.sheet__subtitle {
-  font-size: 13px;
-  color: var(--color-text-muted);
-  margin: 0;
-}
-.sheet__close {
-  width: 32px;
-  height: 32px;
-  border-radius: 50%;
-  border: none;
-  background: var(--color-surface-muted);
-  color: var(--color-text);
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  transition: background-color 0.2s;
-}
-.sheet__close:hover { background: var(--color-surface-hover); }
-.sheet__body {
-  padding: 0 16px 16px;
-  overflow-y: auto;
-  flex: 1;
-}
-
-/* ═══════════════════════════════════════
-   Picker List (radio-style)
-   ═══════════════════════════════════════ */
 .picker-list {
+  margin-top: 8px;
+  max-height: 240px;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -379,34 +270,10 @@ function pickAccount(email) {
   background: rgba(52, 199, 89, 0.16);
 }
 
-.picker-item__left {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-width: 0;
-  flex: 1;
-}
-
-/* Radio circle */
-.picker-item__radio {
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  border: 2px solid var(--color-border-divider, rgba(0,0,0,0.15));
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  transition: border-color 0.15s;
-}
-.picker-item--active .picker-item__radio {
-  border-color: #34c759;
-}
-.picker-item__radio-fill {
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: #34c759;
+.picker-item__check {
+  margin-inline-start: 12px;
+  color: var(--color-primary);
+  font-weight: 700;
 }
 
 .picker-item__main {
@@ -428,18 +295,6 @@ function pickAccount(email) {
   font-size: 12px;
   color: var(--color-text-muted);
 }
-
-/* ═══════════════════════════════════════
-   Transitions
-   ═══════════════════════════════════════ */
-.sheet-fade-enter-active,
-.sheet-fade-leave-active { transition: opacity 0.3s ease; }
-.sheet-fade-enter-from,
-.sheet-fade-leave-to { opacity: 0; }
-.sheet-slide-enter-active,
-.sheet-slide-leave-active { transition: transform 0.3s cubic-bezier(0.32, 0.72, 0, 1); }
-.sheet-slide-enter-from,
-.sheet-slide-leave-to { transform: translateY(100%); }
 
 /* ═══════════════════════════════════════
    Dark mode tweaks

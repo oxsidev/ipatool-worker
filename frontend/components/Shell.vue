@@ -21,9 +21,10 @@
       </button>
       <button
         class="desktop-logout"
+        :disabled="loggingOut"
         @click="emit('logout')"
       >
-        登出
+        {{ loggingOut ? '退出中…' : '登出' }}
       </button>
     </div>
 
@@ -47,6 +48,8 @@
             <component
               :is="currentTab"
               :key="activeTab"
+              :logging-out="loggingOut"
+              @logout="emit('logout')"
               @navigate-settings="selectTab('settings')"
               @navigate-to-appearance="subPage = 'appearance'"
             />
@@ -86,6 +89,7 @@ import homeIcon from '../assets/icons/home.svg?raw'
 import bookmarkIcon from '../assets/icons/bookmark.svg?raw'
 import settingsIcon from '../assets/icons/settings.svg?raw'
 
+defineProps({ loggingOut: Boolean })
 const emit = defineEmits(['logout'])
 
 const Download = defineAsyncComponent(() => import('./DownloadShell.vue'))

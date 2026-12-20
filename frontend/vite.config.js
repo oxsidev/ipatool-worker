@@ -12,6 +12,18 @@ const workerProxy = {
   ws: true,
 }
 
+const adminProxy = {
+  ...workerProxy,
+  configure(proxy) {
+    proxy.on('proxyReq', (outgoing, incoming) => {
+      const scheme = incoming.socket.encrypted ? 'https' : 'http'
+      if (incoming.headers.origin === `${scheme}://${incoming.headers.host}`) {
+        outgoing.setHeader('origin', new URL(workerProxy.target).origin)
+      }
+    })
+  },
+}
+
 export default defineConfig({
   root: 'frontend',
   plugins: [vue()],
@@ -24,9 +36,10 @@ export default defineConfig({
     port: 3000,
     host: '0.0.0.0',
     proxy: {
-      '/auth': workerProxy,
+      '/auth': adminProxy,
+      '/api/webdav': adminProxy,
       '/wisp': workerProxy,
-      '/r2': workerProxy,
+      '/r2': adminProxy,
       '/apple': workerProxy,
       '/m/': workerProxy,
       '/d/': workerProxy,

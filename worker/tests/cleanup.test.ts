@@ -203,3 +203,21 @@ describe('ensureCapacity', () => {
     expect(r2.deleteCalls.length).toBe(0)
   })
 })
+
+it('retains the index and retryable capacity when the R2 batch fails', async () => {
+  const now = new Date(Date.UTC(2026, 4, 7, 20))
+  const when = beijing0300CutoffUtcMs(now)
+  const size = 8 * 1024 ** 3
+  const { env, kv, r2 } = fakeEnv([['asset:old', makeMeta('com.A', '1', when - 1, 'old', size)]])
+  const remove = r2.delete
+  r2.delete = async () => { throw new Error('mock R2 failure') }
+
+  expect(await runScheduledCleanup(env, now)).toBe(0)
+  expect(await ensureCapacity(env)).toEqual({ used: size, deleted: 0 })
+  expect(kv.store.has('asset:old')).toBe(true)
+  expect(r2.store.has('old')).toBe(true)
+
+  r2.delete = remove
+  expect(await runScheduledCleanup(env, now)).toBe(1)
+  expect(kv.store.has('asset:old')).toBe(false)
+})
