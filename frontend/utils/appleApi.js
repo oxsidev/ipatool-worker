@@ -36,7 +36,9 @@ function base64ToBytes(b64) {
   return arr
 }
 
-async function proxyFetch({ url, method = 'GET', headers = {}, bodyBytes }) {
+// The Worker signs the exact body it forwards, so `sapSignature` is a request
+// to sign — never a signature computed here.
+async function proxyFetch({ url, method = 'GET', headers = {}, bodyBytes, sapSignature = false }) {
   const resp = await fetch('/apple/proxy', {
     method: 'POST',
     credentials: 'include',
@@ -46,12 +48,24 @@ async function proxyFetch({ url, method = 'GET', headers = {}, bodyBytes }) {
       method,
       headers,
       body: bodyBytes ? bytesToBase64(bodyBytes) : undefined,
+      sapSignature: sapSignature || undefined,
     }),
   })
   if (!resp.ok) {
     const txt = await resp.text().catch(() => '')
-    const err = new Error(`apple proxy ${resp.status}: ${txt}`)
+    let detail
+    try {
+      detail = JSON.parse(txt)
+    } catch {
+      detail = null
+    }
+    const err = new Error(
+      detail?.error === 'sap unavailable'
+        ? `Apple 登录签名失败（${detail.step || 'sign'}）：${sapHint(detail)}`
+        : `apple proxy ${resp.status}: ${txt}`
+    )
     err.status = resp.status
+    err.sap = detail?.error === 'sap unavailable' ? detail : undefined
     throw err
   }
   const json = await resp.json()
@@ -65,6 +79,16 @@ async function proxyFetch({ url, method = 'GET', headers = {}, bodyBytes }) {
 
 function utf8(bytes) {
   return new TextDecoder('utf-8').decode(bytes)
+}
+
+// Human-readable reason for an SAP signing failure, without leaking Worker
+// internals to the user. `step` names the handshake phase that broke.
+function sapHint(detail) {
+  const step = detail?.step || ''
+  if (step === 'certificate') return '无法从 Apple 获取签名证书，请检查网络后重试'
+  if (step === 'setup' || step === 'handshake') return '与 Apple 的签名握手失败，请稍后重试'
+  if (step === 'request') return 'Worker 无法访问 Apple 签名服务'
+  return 'Worker 无法生成登录签名，请稍后重试'
 }
 
 function generateGuid() {
@@ -153,10 +177,19 @@ export class Store {
         method: 'POST',
         headers: {
           'User-Agent': USER_AGENT,
-          'Content-Type': 'application/x-www-form-urlencoded',
+          'Content-Type': 'application/x-apple-plist',
         },
         bodyBytes,
+        // Apple rejects unsigned sign-in requests (403 since 2026-08); the
+        // signature is produced in the Worker over these exact bytes. It is a
+        // separate step from the request so a signing failure is reported as
+        // such instead of looking like bad credentials.
+        sapSignature: true,
+      }).catch((e) => {
+        if (!e.sap) throw e
+        return { _state: 'failure', failureType: 'SapSigningError', customerMessage: e.message }
       })
+      if (r._state === 'failure') return r
 
       const region = extractRegionFromHeaders(r.headers)
       if (region) inferredRegion = region

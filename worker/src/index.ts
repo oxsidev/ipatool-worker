@@ -1,7 +1,8 @@
 import { handleWebDav } from './webdav'
-import { handleLogin, handleLogout, handleWhoami, requireSession } from './auth'
+import { getSessionId, handleLogin, handleLogout, handleWhoami, requireSession } from './auth'
 import { handleWisp } from './wisp'
 import { handleAppleProxy } from './apple'
+import { handleSap } from './sap/setup'
 import { handleAppleCdn } from './apple-cdn'
 import { handleVersions } from './versions'
 import {
@@ -134,7 +135,18 @@ async function route(
   if (path === '/apple/proxy') {
     const session = await requireSession(env, request)
     if (session instanceof Response) return session
-    return handleAppleProxy(request, env)
+    return handleAppleProxy(request, env, getSessionId(request) || undefined)
+  }
+
+  // SAP request signing. The handshake talks to Apple from here because the
+  // browser cannot produce X-Apple-ActionSignature on its own; the return value
+  // never contains credentials.
+  if (path === '/apple/sap') {
+    const session = await requireSession(env, request)
+    if (session instanceof Response) return session
+    const sessionId = getSessionId(request)
+    if (!sessionId) return notFound()
+    return handleSap(request, env, sessionId)
   }
 
   // Apple CDN binary range proxy. Unlike /apple/proxy, this streams bytes

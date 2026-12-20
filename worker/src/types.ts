@@ -8,6 +8,8 @@ export interface Env {
   USERNAME: string
   APPLE_HOST_ALLOWLIST: string
   SESSION_TTL_SECONDS: string
+  /** Optional override for the UA used in the Apple SAP setup handshake. */
+  SAP_USER_AGENT?: string
 
   // Secrets (wrangler secret put)
   PASSWORD_BCRYPT: string

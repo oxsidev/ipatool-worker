@@ -16,12 +16,19 @@
 
 import type { Env } from './types'
 import { compileHostAllowlist, isHostAllowed } from './wisp-allowlist'
+import { signForSession } from './sap/setup'
 
 interface ProxyBody {
   url: string
   method?: string
   headers?: Record<string, string>
   body?: string // base64 of raw bytes
+  /**
+   * Ask the Worker to sign `body` with the session's SAP signer and add
+   * `X-Apple-ActionSignature`. Only the exact bytes sent upstream are signed,
+   * so `body` is required and an inbound signature header is ignored.
+   */
+  sapSignature?: boolean
 }
 
 function jsonResponse(body: unknown, init: ResponseInit = {}): Response {
@@ -32,6 +39,21 @@ function jsonResponse(body: unknown, init: ResponseInit = {}): Response {
       ...init.headers,
     },
   })
+}
+
+function toBase64(bytes: Uint8Array): string {
+  let binary = ''
+  const chunk = 0x8000
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + chunk)))
+  }
+  return btoa(binary)
+}
+
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const out = new ArrayBuffer(bytes.length)
+  new Uint8Array(out).set(bytes)
+  return out
 }
 
 function isHttpsAppleUrl(rawUrl: string, allowlist: RegExp[]): URL | null {
@@ -46,7 +68,7 @@ function isHttpsAppleUrl(rawUrl: string, allowlist: RegExp[]): URL | null {
   return u
 }
 
-export async function handleAppleProxy(req: Request, env: Env): Promise<Response> {
+export async function handleAppleProxy(req: Request, env: Env, sessionId?: string): Promise<Response> {
   if (req.method !== 'POST') {
     return jsonResponse({ error: 'method not allowed' }, { status: 405 })
   }
@@ -70,12 +92,41 @@ export async function handleAppleProxy(req: Request, env: Env): Promise<Response
   }
 
   // Reconstruct body bytes (preserving exact byte sequence Apple expects).
-  let upstreamBody: BodyInit | undefined = undefined
+  let bodyBytes: Uint8Array | undefined = undefined
   if (body.body && (method === 'POST' || method === 'PUT')) {
     const bin = atob(body.body)
-    const arr = new Uint8Array(bin.length)
-    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i)
-    upstreamBody = arr
+    bodyBytes = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i++) bodyBytes[i] = bin.charCodeAt(i)
+  }
+
+  // SAP signature: computed here, over the exact bytes about to be sent. The
+  // browser cannot do this itself, and a signature it passed in would not match
+  // the body after any edit, so an inbound value is always overwritten.
+  let signature: string | undefined
+  let signedBody: ArrayBuffer | undefined
+  if (body.sapSignature) {
+    if (!sessionId) {
+      return jsonResponse({ error: 'sap signing requires a session' }, { status: 401 })
+    }
+    if (!bodyBytes) {
+      return jsonResponse({ error: 'sap signing requires a body' }, { status: 400 })
+    }
+    try {
+      const signed = await signForSession(env, sessionId, bodyBytes)
+      signature = toBase64(signed)
+      signedBody = toArrayBuffer(bodyBytes)
+    } catch (err) {
+      const failure = err as Error & { step?: string }
+      return jsonResponse(
+        {
+          error: 'sap unavailable',
+          step: failure.step || 'sign',
+          message: failure.message,
+          hint: 'SAP signature could not be produced; see Worker logs',
+        },
+        { status: 502 }
+      )
+    }
   }
 
   const headers = new Headers()
@@ -84,9 +135,13 @@ export async function handleAppleProxy(req: Request, env: Env): Promise<Response
       // Strip hop-by-hop / dangerous headers.
       const lk = k.toLowerCase()
       if (lk === 'host' || lk === 'cookie' || lk === 'connection') continue
+      // Never forward a browser-supplied SAP signature: it would not match
+      // the bytes signed here.
+      if (lk === 'x-apple-actionsignature') continue
       headers.set(k, v)
     }
   }
+  if (signature !== undefined) headers.set('X-Apple-ActionSignature', signature)
   // Always set User-Agent to the iTunes Configurator UA (Apple is sensitive
   // to this; if the caller already set one, prefer theirs).
   if (!headers.has('user-agent')) {
@@ -105,7 +160,7 @@ export async function handleAppleProxy(req: Request, env: Env): Promise<Response
     upstream = await fetch(target.toString(), {
       method,
       headers,
-      body: upstreamBody,
+      body: signedBody,
       redirect: redirectMode,
     })
   } catch (err) {
