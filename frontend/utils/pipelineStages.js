@@ -126,3 +126,15 @@ export function assertUploadedSize({ declared, stored }) {
     throw new PipelineError('upload', `上传大小不一致：本地 ${declared} 字节，R2 记录 ${stored} 字节`)
   }
 }
+
+/** Log lines kept in the download panel. An 800 MB IPA reports hundreds of
+ *  progress events, each of which used to be appended forever to a reactive
+ *  string rendered line by line. */
+export const MAX_LOG_LINES = 200
+
+/** Append one line (with a trailing newline), keeping only the newest `max`. */
+export function appendLog(current, line, max = MAX_LOG_LINES) {
+  const lines = String(current || '').split('\n').filter(Boolean)
+  lines.push(String(line))
+  return lines.slice(-max).map(entry => entry + '\n').join('')
+}

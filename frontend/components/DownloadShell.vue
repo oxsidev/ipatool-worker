@@ -122,10 +122,10 @@
             📋
           </div>
           <p class="empty-state-home__title">
-            暂无进行中的任务
+            搜索应用或输入 App ID
           </p>
           <p class="empty-state-home__desc">
-            搜索应用开始使用
+            选中应用后可下载、签名并生成安装链接
           </p>
         </div>
 
@@ -243,6 +243,13 @@
                 <div class="status-panel__hint">
                   Asset ID: {{ downloadResult.assetId.slice(0, 8) }}…
                 </div>
+                <p
+                  v-if="credentialWarning"
+                  class="status-panel__warn"
+                  role="status"
+                >
+                  {{ credentialWarning }}
+                </p>
               </div>
 
               <!-- 错误面板：失败后原地重试，不是死胡同 -->
@@ -335,6 +342,7 @@ import RetryNote from './RetryNote.vue'
 import { useConnectivity } from '../composables/useConnectivity.js'
 import { OFFLINE_ERROR } from '../utils/connectivity.js'
 import { hydrate, writeDraft } from '../utils/formDraft.js'
+import { appendLog } from '../utils/pipelineStages.js'
 import {
   bindAccountRegion,
   readDefaultAccount,
@@ -372,6 +380,8 @@ const showProgress = ref(false)
 const progressPercent = ref(0)
 const progressStage = ref('')
 const logs = ref('')
+/** Non-fatal notice shown next to the result (e.g. a token that failed to save). */
+const credentialWarning = ref('')
 const downloadResult = ref(null)
 const downloadError = ref('')
 // Stage that failed, so the panel can say which step died instead of a bare
@@ -764,6 +774,7 @@ async function startDownload() {
   }
   downloadError.value = ''
   downloadErrorStage.value = ''
+  credentialWarning.value = ''
   downloadResult.value = null
   resetPurchaseView()
   downloading.value = true
@@ -806,13 +817,16 @@ async function startDownload() {
             if (selectedAccount.value === email) currentRegion.value = bindAccountRegion(email, accountRegionsMap).region
           }
         } catch (e) {
+          // The download can still finish, but the refreshed token was not
+          // saved: say so instead of letting the next run silently re-login.
           console.warn('更新凭据失败:', e)
+          credentialWarning.value = '登录凭据未能保存，下次下载可能需要重新登录'
         }
       },
       onStage: ({ stage, progress, message }) => {
         progressPercent.value = progress * 100
         progressStage.value = message
-        logs.value += `[${stage}] ${message}\n`
+        logs.value = appendLog(logs.value, `[${stage}] ${message}`)
       },
     })
     downloadResult.value = result
@@ -1127,6 +1141,12 @@ async function startDownload() {
 .status-panel__hint {
   font-size: var(--font-size-caption);
   color: var(--color-text-muted);
+}
+
+/* Non-fatal notice: the download succeeded but something next to it did not. */
+.status-panel__warn {
+  font-size: var(--font-size-caption);
+  color: var(--color-warning, #b45309);
 }
 
 .progress-head {

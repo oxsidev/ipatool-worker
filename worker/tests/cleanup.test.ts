@@ -129,3 +129,90 @@ describe('retention settings', () => {
       .toEqual({ keep: true, expiresAt: null })
   })
 })
+
+describe('bounded cleanup scan', () => {
+  /**
+   * KV that pages like the real binding. The delete log exists because the
+   * interesting failure mode is deleting keys *while* paging past them: a real
+   * namespace has no stable index, so a resume mark must be a name, never a
+   * position, and a run must not re-derive its position from a shrinking list.
+   */
+  class PagedKV extends FakeKV {
+    pageSize = 3
+    deletes: string[] = []
+    /**
+     * A real namespace cursor names the last key returned, so paging is immune
+     * to keys being deleted behind it. An index-based fake would make the test
+     * fail on the harness, not on the Worker.
+     */
+    async list({ prefix, cursor }: { prefix?: string; cursor?: string }) {
+      const all = Array.from(this.store.keys()).filter(k => !prefix || k.startsWith(prefix)).sort()
+      const start = cursor ? all.findIndex(k => k > cursor) : 0
+      if (start < 0) return { keys: [], list_complete: true, cursor: '' }
+      const slice = all.slice(start, start + this.pageSize)
+      const done = start + this.pageSize >= all.length
+      return {
+        keys: slice.map(name => ({ name, expiration: undefined })),
+        list_complete: done,
+        cursor: done ? '' : slice[slice.length - 1]!,
+      }
+    }
+    override async delete(key: string) {
+      this.deletes.push(key)
+      this.store.delete(key)
+    }
+  }
+
+  function setup(count: number, retention: Partial<AssetMetadata> = { keep: false, expiresAt: +now - 1000 }) {
+    const kv = new PagedKV()
+    const r2 = new FakeR2()
+    for (let i = 0; i < count; i++) {
+      const [k, v] = asset(`id${i}`, retention)
+      kv.store.set(k, JSON.stringify(v))
+      r2.store.set(v.r2Key, true)
+    }
+    const env = { KV: kv as unknown as KVNamespace, R2: r2 as unknown as R2Bucket } as unknown as Env
+    return { env, kv, r2 }
+  }
+
+  it('stops at the key budget and resumes from the saved mark next run', async () => {
+    const { env, kv, r2 } = setup(9)
+    // Budget of 4 keys: the first run deletes 4 and remembers the first key it
+    // did NOT examine, so the next run cannot skip it.
+    expect(await runScheduledCleanup(env, now, 4)).toBe(4)
+    expect(kv.store.get('cleanup:asset-resume')).toBe('asset:id4')
+    // Continuing from a name, not from a position: the records skipped by the
+    // budget are still deleted even though the first run removed earlier keys.
+    expect(await runScheduledCleanup(env, now, 4)).toBe(4)
+    expect(await runScheduledCleanup(env, now, 4)).toBe(1)
+    // A finished scan clears the mark so the next run starts over.
+    expect(kv.store.has('cleanup:asset-resume')).toBe(false)
+    expect(r2.store.size).toBe(0)
+    expect(kv.store.size).toBe(0)
+  })
+
+  it('never skips or repeats a record across resume boundaries', async () => {
+    const { env, kv } = setup(9)
+    let runs = 0
+    while ([...kv.store.keys()].some(k => k.startsWith('asset:')) && runs++ < 20) {
+      await runScheduledCleanup(env, now, 2)
+    }
+    // Every asset key deleted exactly once: a positional cursor would have
+    // skipped the keys that shifted left after each delete.
+    expect(kv.deletes.filter(k => k.startsWith('asset:')).sort())
+      .toEqual(Array.from({ length: 9 }, (_, i) => `asset:id${i}`).sort())
+  })
+
+  it('clears the resume mark once the whole namespace was examined', async () => {
+    const { env, kv } = setup(5, { keep: true })
+    // A budget smaller than the namespace leaves a mark pointing at the record
+    // this run did not reach, so nothing is ever silently skipped.
+    expect(await runScheduledCleanup(env, now, 4)).toBe(0)
+    expect(kv.store.get('cleanup:asset-resume')).toBe('asset:id4')
+    // The run that reaches the end of the namespace clears it, so the next pass
+    // starts from the top instead of resuming at a name that may be gone.
+    expect(await runScheduledCleanup(env, now, 4)).toBe(0)
+    expect(kv.store.has('cleanup:asset-resume')).toBe(false)
+    expect(kv.store.size).toBe(5)
+  })
+})

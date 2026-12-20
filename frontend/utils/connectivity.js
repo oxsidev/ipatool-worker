@@ -151,19 +151,47 @@ export function startHeartbeat({
       })
   }
 
-  const timer = schedule(() => { beat() }, intervalMs)
-  const onVisibilityChange = () => { beat() }
+  // The interval is created/cleared around visibility so a backgrounded tab
+  // costs nothing: every beat is a real request against the origin.
+  let timer = null
+  // Without a document (tests, non-DOM harnesses) there is no visibility to
+  // consult, so the heartbeat runs as if the page were visible — the same
+  // behaviour as before the visibility gate existed.
+  const running = () => !documentRef || documentRef.visibilityState === 'visible'
+
+  const startTimer = () => {
+    if (timer === null && !stopped) timer = schedule(() => { beat() }, intervalMs)
+  }
+  const stopTimer = () => {
+    if (timer === null) return
+    unschedule(timer)
+    timer = null
+  }
+
+  const onVisibilityChange = () => {
+    if (running()) {
+      // Timers are throttled in a hidden tab, so re-check as soon as it is shown.
+      startTimer()
+      beat()
+    } else {
+      stopTimer()
+    }
+  }
+
   if (documentRef?.addEventListener) {
-    // Timers are throttled in a hidden tab, so re-check as soon as it is shown.
     documentRef.addEventListener('visibilitychange', onVisibilityChange)
   }
-  beat()
+  if (running()) {
+    startTimer()
+    beat()
+  }
 
   return {
     beat,
     stop() {
+      if (stopped) return
       stopped = true
-      unschedule(timer)
+      stopTimer()
       documentRef?.removeEventListener?.('visibilitychange', onVisibilityChange)
       stop()
     },

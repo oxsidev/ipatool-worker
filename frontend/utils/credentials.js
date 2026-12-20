@@ -203,9 +203,13 @@ export async function saveAppleAccount({ email, password, dsPersonId, passwordTo
   const db = await openDb()
   return new Promise((resolve, reject) => {
     const transaction = db.transaction(STORE_APPLE, 'readwrite')
-    transaction.objectStore(STORE_APPLE).put({ email, iv, ct })
+    const request = transaction.objectStore(STORE_APPLE).put({ email, iv, ct })
+    // A failing individual put (quota, disk error) surfaces on the request and
+    // does not always abort the transaction, which used to leave this promise
+    // pending forever — and the caller then reported a successful save.
+    request.onerror = () => reject(request.error || new Error('保存账号失败'))
     transaction.oncomplete = () => resolve()
-    transaction.onabort = () => reject(transaction.error)
+    transaction.onabort = () => reject(transaction.error || new Error('保存账号失败'))
   })
 }
 

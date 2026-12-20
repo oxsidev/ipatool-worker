@@ -178,8 +178,14 @@ const versions = computed(() => {
 })
 
 // ── Fetch version history from worker backend ──────────
+// Switching apps while a fetch is in flight used to let the slower, older
+// response overwrite the list of the app now on screen. Only the newest
+// request may write state.
+let versionToken = 0
+
 async function fetchVersionInfo() {
   if (!props.app?.trackId) return
+  const token = ++versionToken
   loading.value = true
   loadError.value = ''
   rawVersions.value = []
@@ -190,16 +196,19 @@ async function fetchVersionInfo() {
     const resp = await fetch(`/api/versions?appid=${encodeURIComponent(appid)}&country=${encodeURIComponent(country)}`, {
       headers: { 'Content-Type': 'application/json' },
     })
+    if (token !== versionToken) return
     if (!resp.ok) throw new Error(`查询失败 (${resp.status})`)
     const json = await resp.json()
+    if (token !== versionToken) return
     if (json.ok && Array.isArray(json.data)) {
       rawVersions.value = json.data
     }
   } catch (e) {
+    if (token !== versionToken) return
     console.warn('Version history fetch failed:', e)
     loadError.value = e.message || '版本查询失败'
   } finally {
-    loading.value = false
+    if (token === versionToken) loading.value = false
   }
 }
 

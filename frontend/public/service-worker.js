@@ -5,7 +5,11 @@
 // Does NOT cache /apple/proxy, /wisp, /r2, /m, /d, /i — these need fresh
 // network access (Apple TLS sessions, R2 streaming, OTA installd).
 
-const CACHE = 'ipatool-v2'
+// Bump CACHE when the shell's shape changes: activate() deletes every cache it
+// does not recognise, so a stale build's hashed chunks do not linger. Assets are
+// content-hashed, so old chunks are also harmless to keep — but the HTML entry
+// is not, and that is what the navigation handler below refreshes.
+const CACHE = 'ipatool-v3'
 const SHELL = ['/']
 
 self.addEventListener('install', (event) => {
@@ -37,6 +41,9 @@ self.addEventListener('fetch', (event) => {
       if (response.ok && response.type === 'basic') {
         try {
           const cache = await caches.open(CACHE)
+          // Always store the shell under '/': the offline fallback below reads
+          // '/', so caching a deep link's HTML under its own URL would leave the
+          // fallback serving whatever was cached first, forever.
           await cache.put('/', response.clone())
         } catch { /* The online page is still usable. */ }
       }
@@ -59,6 +66,8 @@ self.addEventListener('fetch', (event) => {
         return cached
       }
       return fetch(event.request).then((resp) => {
+        // Only same-origin basics are cacheable: an opaque or redirected reply
+        // stored under a hashed asset URL would shadow the real file later.
         if (resp.ok && resp.type === 'basic') {
           const copy = resp.clone()
           caches.open(CACHE).then((c) => c.put(event.request, copy))

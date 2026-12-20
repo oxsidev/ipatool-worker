@@ -9,7 +9,7 @@ import { buildPlist, parsePlist } from './plist.js'
 
 import { reliableRequest, RequestError, responseError } from './requestReliability.js'
 import { appleRetryFeedback } from './requestFeedback.js'
-import { identifyStoreRegion, regionFromHeaders, STOREFRONT_TO_REGION } from './regionIdentity.js'
+import { headerValue, identifyStoreRegion, regionFromHeaders, STOREFRONT_TO_REGION } from './regionIdentity.js'
 
 async function appleRequest(operation, replaySafe) {
   const feedback = appleRetryFeedback()
@@ -74,7 +74,9 @@ function approvedAuthEndpoint(value) {
 }
 
 function podFromHeaders(headers) {
-  const headerPod = headers?.pod
+  // The Worker rebuilds response headers through Headers.forEach(), so names
+  // arrive lower-cased in practice, but do not depend on that.
+  const headerPod = headerValue(headers, 'pod')
   if (headerPod && validPod(headerPod)) return String(headerPod).trim()
   return null
 }

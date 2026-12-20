@@ -23,7 +23,9 @@ watchEffect((onCleanup) => {
   if (retryAt == null) return
   const update = () => { seconds.value = Math.max(0, Math.ceil((retryAt - Date.now()) / 1000)) }
   update()
-  const timer = setInterval(update, 100)
+  // The label is whole seconds, so a 100 ms tick only re-rendered the same
+  // number nine times out of ten.
+  const timer = setInterval(update, 1000)
   onCleanup(() => clearInterval(timer))
 })
 </script>

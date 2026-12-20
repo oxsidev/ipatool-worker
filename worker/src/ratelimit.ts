@@ -40,6 +40,14 @@ export async function checkRateLimit(env: Env, opts: RateLimitOptions): Promise<
     Math.ceil((((bucketId + 1) * opts.windowSeconds * 1000) - now) / 1000)
   )
 
+  // A missing client IP must never collapse every caller into one counter:
+  // that turns five anonymous requests into a global outage of the endpoint.
+  // Without an identity there is nothing to count per client, so the window is
+  // skipped for this request only (still logs, still best-effort).
+  if (!opts.identity) {
+    return { allowed: true, used: 0, limit: opts.limit, retryAfter }
+  }
+
   try {
     const used = await env.KV.get(key)
     const next = (used ? parseInt(used, 10) || 0 : 0) + 1
@@ -56,11 +64,18 @@ export async function checkRateLimit(env: Env, opts: RateLimitOptions): Promise<
   }
 }
 
-/** Client identity for rate limiting. Same-origin Worker: CF-Connecting-IP. */
+/**
+ * Client identity for rate limiting. CF-Connecting-IP is set by the edge and
+ * cannot be spoofed by the client. X-Forwarded-For is a client-supplied header
+ * on a Worker, so it is only honoured when it looks like the edge already
+ * rewrote it; otherwise this returns '' and the caller's window is skipped
+ * rather than shared with every other caller.
+ */
 export function clientIdentity(req: Request): string {
-  return (
-    req.headers.get('cf-connecting-ip') ||
-    (req.headers.get('x-forwarded-for') || '').split(',')[0]?.trim() ||
-    'unknown'
-  )
+  const direct = req.headers.get('cf-connecting-ip')
+  if (direct) return direct.trim()
+  const forwarded = (req.headers.get('x-forwarded-for') || '').split(',')[0]?.trim()
+  // A real proxy appends its own view of the peer; a bare X-Forwarded-For that
+  // the client typed itself is not an identity we can bucket on.
+  return req.headers.get('x-real-ip') ? forwarded || '' : ''
 }

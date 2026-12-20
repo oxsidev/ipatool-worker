@@ -329,9 +329,10 @@ const encryptionReady = ref(false)
 const encryptionError = ref('')
 const appleEmails = ref([])
 const ADD_DRAFT = 'settings-add-account'
-const savedDraft = hydrate({ email: '', password: '', mfa: '' }, ADD_DRAFT)
-// 刷新或离线重进设置页时，把已填的账号信息还原
-const showAddForm = ref(Boolean(savedDraft.email || savedDraft.password))
+// 只记住邮箱：Apple 密码与二次验证码不进任何持久存储，只存在于本页内存里。
+const savedDraft = hydrate({ email: '' }, ADD_DRAFT)
+// 刷新或离线重进设置页时，把已填的邮箱还原并展开表单
+const showAddForm = ref(Boolean(savedDraft.email))
 const { online } = useConnectivity()
 const offline = computed(() => !online.value)
 const accountRegions = ref({})
@@ -339,7 +340,9 @@ const defaultEmail = ref('')
 const defaultFeedback = ref({ email: '', phase: 'idle', text: '' })
 const deletingEmail = ref('')
 const addForm = reactive({
-  ...savedDraft,
+  email: savedDraft.email,
+  password: '',
+  mfa: '',
   needsMfa: false,
   verifying: false,
   error: '',
@@ -347,8 +350,8 @@ const addForm = reactive({
   offline: false
 })
 
-watch(() => [addForm.email, addForm.password, addForm.mfa], () => {
-  writeDraft(ADD_DRAFT, pick(addForm, ['email', 'password', 'mfa']))
+watch(() => addForm.email, () => {
+  writeDraft(ADD_DRAFT, pick(addForm, ['email']))
 })
 
 function regionText(email) {
@@ -487,13 +490,21 @@ async function onAddAccount() {
       accountInfo: result.accountInfo,
       headerRegion: result.region,
     })
-    await saveAppleAccount({
-      email: addForm.email,
-      password: addForm.password,
-      dsPersonId: result.dsPersonId,
-      passwordToken: result.passwordToken,
-      region: identified.region || result.region || '',
-    })
+    try {
+      await saveAppleAccount({
+        email: addForm.email,
+        password: addForm.password,
+        dsPersonId: result.dsPersonId,
+        passwordToken: result.passwordToken,
+        region: identified.region || result.region || '',
+      })
+    } catch {
+      // Apple accepted the login but the browser refused to store it; saying
+      // "added" here would promise an account that will not be there later.
+      addForm.error = '账号验证成功，但浏览器无法保存（存储空间不足或被禁用），请清理空间后重试'
+      addForm.retryable = false
+      return
+    }
 
     resetAddForm()
     await refreshRestoredAccounts()

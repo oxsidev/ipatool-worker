@@ -177,11 +177,21 @@ export function formatRegionLabel(region) {
   return name ? `${name} ${code}` : code
 }
 
+// Apple's storefront headers reach us through /apple/proxy, which rebuilds them
+// with Headers.forEach() and therefore always lower-cases the names. Look them
+// up case-insensitively instead of by exact key, or this returns '' forever.
+export function headerValue(headers, name) {
+  if (!headers || typeof headers !== 'object') return undefined
+  const wanted = name.toLowerCase()
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === wanted) return value
+  }
+  return undefined
+}
+
 export function regionFromHeaders(headers) {
-  if (!headers || typeof headers !== 'object') return ''
   for (const key of HEADER_KEYS) {
-    const value = headers[key] ?? headers[key.toLowerCase()]
-    const region = normalizeStorefront(value)
+    const region = normalizeStorefront(headerValue(headers, key))
     if (region) return region
   }
   return ''

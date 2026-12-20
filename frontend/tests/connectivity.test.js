@@ -133,3 +133,41 @@ test('heartbeat reports recovery only once and re-arms after a failed beat', asy
 
   controller.stop()
 })
+
+test('the heartbeat pauses while the tab is hidden and stops for good on demand', async () => {
+  let visibleState = 'hidden'
+  const listeners = new Map()
+  let scheduled = 0
+  let cleared = 0
+  let beats = 0
+  const controller = startHeartbeat({
+    request: async () => { beats++; return { ok: true } },
+    base: 'https://ipa.example',
+    schedule: () => { scheduled++; return scheduled },
+    unschedule: () => { cleared++ },
+    documentRef: {
+      get visibilityState() { return visibleState },
+      addEventListener: (name, cb) => listeners.set(name, cb),
+      removeEventListener: (name) => listeners.delete(name),
+    },
+  })
+
+  // Nothing runs in a background tab: every beat is a request to our origin.
+  assert.equal(scheduled, 0)
+  assert.equal(beats, 0)
+
+  visibleState = 'visible'
+  listeners.get('visibilitychange')()
+  assert.equal(scheduled, 1)
+  assert.ok(beats >= 1)
+
+  visibleState = 'hidden'
+  listeners.get('visibilitychange')()
+  assert.equal(cleared, 1)
+  assert.equal(listeners.has('visibilitychange'), true, 'still listening so it can resume')
+
+  controller.stop()
+  assert.equal(listeners.has('visibilitychange'), false)
+  // Calling stop twice used to recurse into itself.
+  assert.doesNotThrow(() => controller.stop())
+})

@@ -95,11 +95,12 @@ const loginLoading = ref(false)
 const loginError = ref('')
 const failedWhileOffline = ref(false)
 
-// 登录失败（含离线）后保留输入，并给出重试入口
-const loginForm = reactive(hydrate({ username: '', password: '' }, DRAFT_KEY))
+// 登录失败（含离线）后保留输入，并给出重试入口。草稿只存用户名：
+// sessionStorage 是明文，管理员密码没有理由跨刷新留在里面。
+const loginForm = reactive({ ...hydrate({ username: '' }, DRAFT_KEY), password: '' })
 
-watch(loginForm, (value) => {
-  writeDraft(DRAFT_KEY, pick(value, ['username', 'password']))
+watch(() => loginForm.username, (value) => {
+  writeDraft(DRAFT_KEY, pick({ username: value }, ['username']))
 })
 
 const offline = computed(() => !online.value)

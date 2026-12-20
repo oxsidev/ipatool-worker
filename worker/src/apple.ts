@@ -57,6 +57,46 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return out
 }
 
+/** Hard ceiling on an upstream body. Apple API replies are plist/JSON; a
+ * multi-megabyte answer means something is wrong and holding it in memory (plus
+ * the base64 copy in the envelope) would blow the Worker's limits. */
+const MAX_PROXY_BYTES = 4 * 1024 * 1024
+
+class ProxyTooLarge extends Error {}
+
+async function readCapped(resp: Response, limit: number): Promise<Uint8Array> {
+  const declared = Number(resp.headers.get('content-length'))
+  if (Number.isFinite(declared) && declared > limit) {
+    await resp.body?.cancel().catch(() => {})
+    throw new ProxyTooLarge()
+  }
+  const reader = resp.body?.getReader()
+  if (!reader) return new Uint8Array(0)
+  const chunks: Uint8Array[] = []
+  let length = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      length += value.byteLength
+      if (length > limit) {
+        await reader.cancel().catch(() => {})
+        throw new ProxyTooLarge()
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  const out = new Uint8Array(length)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return out
+}
+
 function isHttpsAppleUrl(rawUrl: string, allowlist: RegExp[]): URL | null {
   let u: URL
   try {
@@ -138,6 +178,10 @@ export async function handleAppleProxy(req: Request, env: Env, sessionId?: strin
       // Strip hop-by-hop / dangerous headers.
       const lk = k.toLowerCase()
       if (lk === 'host' || lk === 'cookie' || lk === 'connection') continue
+      // Credentials belong to the Worker's own session cookie, never to an
+      // Apple request the browser composed; forwarding them would hand an
+      // attacker-controlled header straight to Apple.
+      if (lk === 'authorization' || lk === 'proxy-authorization') continue
       // Never forward a browser-supplied SAP signature: it would not match
       // the bytes signed here.
       if (lk === 'x-apple-actionsignature') continue
@@ -194,8 +238,12 @@ export async function handleAppleProxy(req: Request, env: Env, sessionId?: strin
         signal: controller.signal,
       })
     }
-    buf = new Uint8Array(await upstream.arrayBuffer())
-  } catch {
+    buf = await readCapped(upstream, MAX_PROXY_BYTES)
+  } catch (err) {
+    if (err instanceof ProxyTooLarge) {
+      console.warn('Apple API response too large')
+      return jsonResponse({ error: 'response too large' }, { status: 413 })
+    }
     const code = controller.signal.aborted ? 'timeout' : 'network'
     console.warn('Apple API transport failure', code)
     return errorResponse(code)
@@ -204,7 +252,14 @@ export async function handleAppleProxy(req: Request, env: Env, sessionId?: strin
   }
 
   const upstreamHeaders: Record<string, string> = {}
-  upstream.headers.forEach((value, name) => { upstreamHeaders[name] = value })
+  upstream.headers.forEach((value, name) => {
+    // `set-cookie` would let an Apple session cookie be replayed by the page,
+    // and the rest are hop-by-hop or proxy-internal.
+    const lk = name.toLowerCase()
+    if (lk === 'set-cookie' || lk === 'set-cookie2' || lk === 'connection' ||
+      lk === 'transfer-encoding' || lk === 'keep-alive') return
+    upstreamHeaders[name] = value
+  })
   return jsonResponse({
     status: upstream.status,
     headers: upstreamHeaders,

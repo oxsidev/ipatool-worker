@@ -6,6 +6,13 @@ import { clientIdentity } from './ratelimit'
 const SESSION_COOKIE = 'sid'
 const RATELIMIT_WINDOW_SECONDS = 15 * 60
 const RATELIMIT_MAX = 5
+const SESSION_EPOCH_KEY = 'sess:epoch'
+/**
+ * A bcrypt digest of a throwaway string, cost 12 — the same cost as the real
+ * secret. Compared against when the submitted username does not match, so a
+ * wrong username costs exactly as much as a wrong password.
+ */
+const DUMMY_BCRYPT = '$2a$12$lhGXcusDUl6QjTshodOeguEaQG/aO5PIsFy8uuyg8a8KEv/Ai36Di'
 
 function jsonResponse(body: unknown, init: ResponseInit = {}): Response {
   return new Response(JSON.stringify(body), {
@@ -51,6 +58,12 @@ export function getSessionId(req: Request): string | null {
   return parseCookie(req.headers.get('cookie'), SESSION_COOKIE)
 }
 
+async function sessionEpoch(env: Env): Promise<number> {
+  const raw = await env.KV.get(SESSION_EPOCH_KEY)
+  const epoch = Number(raw)
+  return Number.isFinite(epoch) && epoch > 0 ? epoch : 0
+}
+
 export async function getSession(env: Env, req: Request): Promise<SessionData | null> {
   const sid = getSessionId(req)
   if (!sid) return null
@@ -62,6 +75,11 @@ export async function getSession(env: Env, req: Request): Promise<SessionData | 
     // session concurrently deleted by logout.
     if (!data || data.username !== env.USERNAME || !Number.isFinite(data.createdAt) ||
       Date.now() - data.createdAt >= sessionTtl(env) * 1000) return null
+    // Logout cannot enumerate every sid a user ever held, so it advances a
+    // global epoch instead; any session minted before it is dead. Same-user,
+    // same-browser semantics: logging out logs out everywhere.
+    const issued = Number(data.epoch)
+    if ((Number.isFinite(issued) ? issued : 0) < await sessionEpoch(env)) return null
     return data
   } catch {
     return null
@@ -142,6 +160,9 @@ export async function handleLogin(req: Request, env: Env): Promise<Response> {
     )
   }
   if (username !== env.USERNAME) {
+    // Same cost as the real check: a fast rejection here would let an attacker
+    // enumerate the admin username by timing alone.
+    await bcrypt.compare(password, DUMMY_BCRYPT)
     return jsonResponse({ error: 'invalid credentials' }, { status: 401 })
   }
 
@@ -155,6 +176,7 @@ export async function handleLogin(req: Request, env: Env): Promise<Response> {
     username,
     createdAt: Date.now(),
     lastSeenAt: Date.now(),
+    epoch: await sessionEpoch(env),
   }
   await env.KV.put(`sess:${sid}`, JSON.stringify(session), {
     expirationTtl: sessionTtl(env),
@@ -186,6 +208,10 @@ export async function handleLogout(req: Request, env: Env): Promise<Response> {
   const sid = getSessionId(req)
   if (sid) {
     await env.KV.delete(`sess:${sid}`)
+    // The presented sid is gone; the epoch bump also invalidates any other
+    // session for this admin (another browser, a copied cookie) instead of
+    // leaving it valid for the full 30-day TTL.
+    await env.KV.put(SESSION_EPOCH_KEY, String(Date.now()))
   }
   const cookie = [
     `${SESSION_COOKIE}=`,

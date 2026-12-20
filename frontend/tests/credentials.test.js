@@ -17,6 +17,8 @@ test('credential initialization shares a committed key and preserves legacy or c
   function transaction(name) {
     const entries = stores[name]
     const tx = {
+      oncomplete: () => {},
+      onabort: () => {},
       objectStore: () => ({
         get(key) {
           const request = { result: entries.get(key) }
@@ -38,10 +40,12 @@ test('credential initialization shares a committed key and preserves legacy or c
           return request
         },
         put(record) {
+          const request = {}
           queueMicrotask(() => {
             entries.set(record.email, record)
             tx.oncomplete()
           })
+          return request
         },
       }),
     }

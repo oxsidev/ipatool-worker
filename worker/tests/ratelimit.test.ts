@@ -65,15 +65,27 @@ describe('checkRateLimit', () => {
 })
 
 describe('clientIdentity', () => {
-  it('prefers CF-Connecting-IP and falls back to the first forwarded hop', () => {
+  it('prefers CF-Connecting-IP and only trusts a forwarded hop behind a real proxy', () => {
     expect(
       clientIdentity(
         new Request('https://w/', { headers: { 'cf-connecting-ip': '9.9.9.9', 'x-forwarded-for': '1.1.1.1' } })
       )
     ).toBe('9.9.9.9')
-    expect(clientIdentity(new Request('https://w/', { headers: { 'x-forwarded-for': '2.2.2.2, 3.3.3.3' } }))).toBe(
-      '2.2.2.2'
-    )
-    expect(clientIdentity(new Request('https://w/'))).toBe('unknown')
+    // A client can type X-Forwarded-For itself, so it is only an identity when
+    // the edge also stamped X-Real-IP.
+    expect(clientIdentity(new Request('https://w/', { headers: { 'x-forwarded-for': '2.2.2.2, 3.3.3.3' } }))).toBe('')
+    expect(
+      clientIdentity(
+        new Request('https://w/', { headers: { 'x-real-ip': '2.2.2.2', 'x-forwarded-for': '2.2.2.2, 3.3.3.3' } })
+      )
+    ).toBe('2.2.2.2')
+  })
+
+  it('reports no identity instead of a shared "unknown" bucket', () => {
+    // Regression: every caller without an IP used to collapse into one
+    // `rl:login:unknown` counter, so five anonymous requests locked the admin
+    // out of the whole site for the rest of the window.
+    expect(clientIdentity(new Request('https://w/'))).toBe('')
+    expect(clientIdentity(new Request('https://w/', { headers: { 'cf-connecting-ip': '7.7.7.7' } }))).toBe('7.7.7.7')
   })
 })

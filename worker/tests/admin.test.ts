@@ -130,3 +130,73 @@ it('lists a legacy asset with a signed install link, serves OTA, and keeps faile
   expect((await request(`/d/${segment}.ipa`)).status).toBe(404)
   expect(await (await list()).json()).toMatchObject({ assets: [], storage: { usedBytes: 0 } })
 })
+
+it('keeps listing when one asset record is corrupt and withholds links for unfinished uploads', async () => {
+  const { request, authenticate, values, objects } = fixture()
+  const goodId = '12345678-1234-1234-1234-123456789abc'
+  const pendingId = '22345678-1234-1234-1234-123456789abc'
+  objects.set('app/example.ipa', 3)
+  values.set(`asset:${goodId}`, JSON.stringify({
+    r2Key: 'app/example.ipa', title: 'A', version: '1', bundleId: 'com.example', size: 3,
+    contentType: 'application/octet-stream', uploadedAt: Date.now(),
+  }))
+  values.set(`asset:${pendingId}`, JSON.stringify({
+    r2Key: 'app/pending.ipa', title: 'B', version: '1', bundleId: 'com.example', size: 3,
+    status: 'uploading', uploadedAt: Date.now(),
+  }))
+  values.set('asset:corrupt', '{not json')
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  const headers = await authenticate()
+  const res = await request('/r2/list', { headers })
+  expect(res.status).toBe(200)
+  const data = await res.json() as { assets: Array<{ assetId: string; linkSegment: string | null }> }
+  const ids = data.assets.map(asset => asset.assetId).sort()
+  expect(ids).toEqual([goodId, pendingId])
+  expect(data.assets.find(asset => asset.assetId === goodId)!.linkSegment).toMatch(/^/)
+  expect(data.assets.find(asset => asset.assetId === pendingId)!.linkSegment).toBeNull()
+  expect(warn).toHaveBeenCalledWith('asset metadata unreadable:', 'asset:corrupt')
+  warn.mockRestore()
+})
+
+describe('administrator session and export regressions', () => {
+  it('exports an existing IPA as a redirect to a signed download link', async () => {
+    const { request, authenticate, values, objects } = fixture()
+    const assetId = '12345678-1234-1234-1234-123456789abc'
+    objects.set('app/example.ipa', 3)
+    values.set(`asset:${assetId}`, JSON.stringify({
+      r2Key: 'app/example.ipa', title: 'A', version: '1', bundleId: 'com.example', size: 3,
+      contentType: 'application/octet-stream', uploadedAt: Date.now(),
+    }))
+    const headers = await authenticate()
+    const exported = await request(`/r2/export/${assetId}`, { headers })
+    expect(exported.status).toBe(302)
+    expect(exported.headers.get('location')).toMatch(new RegExp(`^${site}/d/${assetId}\\.\\d+\\.`))
+    expect(exported.headers.get('cache-control')).toBe('no-store')
+    // The redirect target must actually serve the IPA to a cookieless client.
+    const follow = await request(new URL(exported.headers.get('location')!).pathname)
+    expect(follow.status).toBe(200)
+    expect(await follow.text()).toBe('ipa')
+    expect((await request('/r2/export/deadbeef', { headers })).status).toBe(404)
+  })
+
+  it('revokes every session for the admin on logout, not just the presented cookie', async () => {
+    const { request, authenticate } = fixture()
+    const first = await authenticate()
+    const second = await authenticate()
+    expect(first.cookie).not.toBe(second.cookie)
+    expect((await request('/auth/whoami', { headers: second })).status).toBe(200)
+    const logout = await request('/auth/logout', { method: 'POST', headers: first })
+    expect(logout.status).toBe(200)
+    // The session that was never presented is dead too: a copied cookie must not
+    // outlive the logout for the rest of its 30-day TTL.
+    expect((await request('/auth/whoami', { headers: second })).status).toBe(401)
+  })
+
+  it('still issues a working session after a logout', async () => {
+    const { request, authenticate } = fixture()
+    const first = await authenticate()
+    await request('/auth/logout', { method: 'POST', headers: first })
+    const fresh = await authenticate()
+    expect((await request('/auth/whoami', { headers: fresh })).status).toBe(200)
+  })
+})

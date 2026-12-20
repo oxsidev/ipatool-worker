@@ -1,11 +1,9 @@
 // Keeps half-filled forms across a remount or a reload (offline, flaky network,
-// tab evicted on iOS). Only whatever the user typed is stored, in
-// sessionStorage: it dies with the tab and never touches credentials at rest
-// beyond that one tab's lifetime.
-//
-// The PIN / master passwords are wrapped in password-type inputs; those are
-// stored only while the tab is alive for the same reason the UI already keeps
-// them in memory.
+// tab evicted on iOS). sessionStorage dies with the tab, but it is still
+// plaintext on disk and readable by anything that can run in the page, so only
+// non-secret fields are ever written here: usernames, account emails, search
+// terms. Passwords and verification codes stay in component memory and are
+// re-typed after a reload.
 
 const PREFIX = 'ipatool-draft:'
 
@@ -56,11 +54,22 @@ export function hydrate(initial, key, fields) {
   const draft = readDraft(key)
   if (!draft) return { ...initial }
   const merged = { ...initial }
+  let dropped = false
   for (const field of fields ?? Object.keys(initial)) {
     if (field in draft && typeof draft[field] === typeof initial[field]) {
       merged[field] = draft[field]
     }
   }
+  // Drafts written by older builds also carried passwords and verification
+  // codes. Anything the caller did not ask for is dropped from storage here, so
+  // an upgrade cleans the plaintext out instead of leaving it behind.
+  for (const field of Object.keys(draft)) {
+    if (!(field in initial)) {
+      dropped = true
+      break
+    }
+  }
+  if (dropped) writeDraft(key, pick(merged, Object.keys(initial)))
   return merged
 }
 

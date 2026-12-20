@@ -54,3 +54,33 @@ test('corrupt or unreadable storage never breaks the form', () => {
   assert.equal(clearDraft('x'), undefined)
   assert.deepEqual(hydrate({ a: '' }, 'x'), { a: '' })
 })
+
+test('a draft never carries a password or a verification code', () => {
+  const store = memoryStorage()
+  globalThis.sessionStorage = store
+
+  // What the components now write: identity only.
+  writeDraft('settings-add-account', pick({ email: 'someone@example.com', password: 'app-pass', mfa: '123456' }, ['email']))
+  const raw = store.map.get('ipatool-draft:settings-add-account')
+  assert.equal(raw, JSON.stringify({ email: 'someone@example.com' }))
+  assert.doesNotMatch(raw, /app-pass|123456/)
+
+  // The form still opens on the restored email, and the secret fields start empty.
+  const initial = { email: '', password: '', mfa: '' }
+  const restored = hydrate({ email: '' }, 'settings-add-account')
+  assert.deepEqual(restored, { email: 'someone@example.com' })
+  // A form whose initial value keeps the secret fields starts them empty.
+  assert.deepEqual(hydrate(initial, 'settings-add-account'), { email: 'someone@example.com', password: '', mfa: '' })
+})
+
+test('hydrating drops secret fields an older build left in the draft', () => {
+  const store = memoryStorage()
+  globalThis.sessionStorage = store
+  // Written by a previous version that persisted everything.
+  writeDraft('login', { username: 'owner', password: 'admin-pass' })
+
+  assert.deepEqual(hydrate({ username: '' }, 'login'), { username: 'owner' })
+  const cleaned = store.map.get('ipatool-draft:login')
+  assert.equal(cleaned, JSON.stringify({ username: 'owner' }))
+  assert.doesNotMatch(cleaned, /admin-pass/)
+})

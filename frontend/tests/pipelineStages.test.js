@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  MAX_LOG_LINES,
   PipelineError,
+  appendLog,
   assertCompleteDownload,
   assertUploadedSize,
   isRetryableError,
@@ -126,4 +128,22 @@ test('an upload whose stored size disagrees is rejected', () => {
   )
   assert.doesNotThrow(() => assertUploadedSize({ declared: 100, stored: 100 }))
   assert.doesNotThrow(() => assertUploadedSize({ declared: 100, stored: undefined }))
+})
+
+test('the download log keeps only the newest lines', () => {
+  let log = ''
+  for (let i = 0; i < 500; i++) log = appendLog(log, `[download] chunk ${i}`)
+
+  const lines = log.trimEnd().split('\n')
+  assert.equal(lines.length, MAX_LOG_LINES)
+  assert.equal(lines.at(-1), '[download] chunk 499')
+  // The oldest lines are the ones dropped, so the panel keeps what just happened.
+  assert.equal(lines[0], `[download] chunk ${500 - MAX_LOG_LINES}`)
+})
+
+test('a bounded log still records a short run in full', () => {
+  let log = ''
+  log = appendLog(log, 'a')
+  log = appendLog(log, 'b')
+  assert.equal(log, 'a\nb\n')
 })

@@ -31,6 +31,8 @@ export interface SessionData {
   username: string
   createdAt: number
   lastSeenAt: number
+  /** Session epoch at issue time; a logout bumps it and kills older sessions. */
+  epoch?: number
 }
 
 export interface AssetMetadata {

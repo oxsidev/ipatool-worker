@@ -120,8 +120,28 @@ function selectTab(tabId) {
   activeTab.value = tabId
 }
 
+// Keep this in sync with the compact tab bar media query below
+// (max-width: 900px and max-height: 500px). If the bar shrinks for a landscape
+// phone while isMobile still says "desktop", the content keeps the 72px padding
+// of a bar that is no longer there — and the desktop tabs render at 800px wide.
+const MOBILE_QUERY = '(max-width: 767px), (max-width: 900px) and (max-height: 500px)'
+
+let resizeFrame = 0
+
 function checkMobile() {
-  isMobile.value = window.innerWidth < 768
+  isMobile.value = window.matchMedia?.(MOBILE_QUERY).matches
+    ?? window.innerWidth < 768
+}
+
+// Mobile browsers fire `resize` on every address-bar pixel while scrolling;
+// coalescing into one animation frame keeps a scroll from running matchMedia
+// and re-evaluating the layout dozens of times per second.
+function onResize() {
+  if (resizeFrame) return
+  resizeFrame = requestAnimationFrame(() => {
+    resizeFrame = 0
+    checkMobile()
+  })
 }
 
 function prefetchAsyncChunks() {
@@ -138,14 +158,20 @@ function prefetchAsyncChunks() {
   }
 }
 
+let prefetchTimer = null
+
 onMounted(() => {
   checkMobile()
-  window.addEventListener('resize', checkMobile)
-  setTimeout(prefetchAsyncChunks, 300)
+  window.addEventListener('resize', onResize)
+  prefetchTimer = setTimeout(prefetchAsyncChunks, 300)
 })
 
 onUnmounted(() => {
-  window.removeEventListener('resize', checkMobile)
+  window.removeEventListener('resize', onResize)
+  if (resizeFrame) cancelAnimationFrame(resizeFrame)
+  // Logging out unmounts the shell; a pending prefetch would fetch two chunks
+  // for a page the user no longer has.
+  if (prefetchTimer !== null) clearTimeout(prefetchTimer)
 })
 </script>
 

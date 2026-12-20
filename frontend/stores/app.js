@@ -83,7 +83,6 @@ export const useAppStore = defineStore('app', () => {
   }
 
   // ─── UI state ─────────────────────────────────────────
-  const activeTab = ref('download')
   const accountsUpdateCounter = ref(0)
   const triggerAccountsUpdate = () => {
     accountsUpdateCounter.value++
@@ -99,7 +98,6 @@ export const useAppStore = defineStore('app', () => {
     pipelineState,
     resetPipeline,
     setPipelineStage,
-    activeTab,
     accountsUpdateCounter,
     triggerAccountsUpdate,
   }

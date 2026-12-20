@@ -30,6 +30,7 @@ const checking = ref(false)
 const changeAt = ref(0)
 
 let listenersAttached = false
+let stopHeartbeat = null
 // True between "a request failed" and the next successful request or probe, so
 // a heartbeat answer cannot hide a failure it did not resolve.
 let suspect = false
@@ -137,10 +138,24 @@ function attach() {
   window.addEventListener('online', onBrowserOnline)
   window.addEventListener('offline', onBrowserOffline)
   window.addEventListener('visibilitychange', onVisibilityChange)
-  startHeartbeat({
+  const controller = startHeartbeat({
     onVisibleChange: onHeartbeatVisible,
     onHiddenChange: onHeartbeatHidden,
   })
+  stopHeartbeat = () => controller.stop()
+  // A bfcache restore must not leave a second interval behind.
+  window.addEventListener('pagehide', detach)
+}
+
+function detach() {
+  if (!listenersAttached) return
+  listenersAttached = false
+  window.removeEventListener('online', onBrowserOnline)
+  window.removeEventListener('offline', onBrowserOffline)
+  window.removeEventListener('visibilitychange', onVisibilityChange)
+  window.removeEventListener('pagehide', detach)
+  stopHeartbeat?.()
+  stopHeartbeat = null
 }
 
 // The app mounts once; the listeners live for the page.

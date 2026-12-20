@@ -13,6 +13,7 @@ import {
   catalogRequests,
   identifyStoreRegion,
   normalizeStorefront,
+  regionFromHeaders,
 } from '../utils/regionIdentity.js'
 import {
   classifyPurchaseStatus,
@@ -199,4 +200,24 @@ test('download history stores, lists, and clears without credentials', () => {
   clearDownloadHistory(storage)
   assert.deepEqual(listDownloadHistory(storage), [])
   assert.equal(storage.data[STORAGE_KEYS.DOWNLOAD_HISTORY], undefined)
+})
+
+test('reads Apple storefront headers whatever case the Worker delivers', () => {
+  // /apple/proxy rebuilds the headers with Headers.forEach(), which lower-cases
+  // every name. A case-sensitive lookup silently returned '' for every login.
+  assert.equal(regionFromHeaders({ 'x-apple-store-front': '143441-1,29' }), 'US')
+  assert.equal(regionFromHeaders({ 'X-Apple-Store-Front': '143465-19,29' }), 'CN')
+  assert.equal(regionFromHeaders({ 'X-Set-Apple-Store-Front': '143465' }), 'CN')
+  assert.equal(regionFromHeaders({}), '')
+  assert.equal(regionFromHeaders(null), '')
+})
+
+test('a storefront only seen in a lower-cased header still picks the store', () => {
+  const identified = identifyStoreRegion({
+    accountInfo: {},
+    headerRegion: '',
+    headers: { 'x-apple-store-front': '143441-1,29' },
+  })
+  assert.equal(identified.region, 'US')
+  assert.equal(identified.source, 'storefront')
 })

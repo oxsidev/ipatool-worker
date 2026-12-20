@@ -70,3 +70,51 @@ it('keeps the upstream deadline active while the response body is read', async (
   expect(response.status).toBe(504)
   expect(await response.json()).toEqual({ code: 'timeout', error: 'Upstream request timed out' })
 })
+
+it('never hands an Apple set-cookie back to the browser and drops credential headers', async () => {
+  const fetchApple = vi.fn(async (_url: string, init: RequestInit) => {
+    const sent = new Headers(init.headers as HeadersInit)
+    // A page-supplied Authorization must not reach Apple: only the Worker's own
+    // SAP signature is ever attached.
+    expect(sent.has('authorization')).toBe(false)
+    expect(sent.has('cookie')).toBe(false)
+    return new Response('ok', {
+      status: 200,
+      headers: { 'set-cookie': 'session=abc; Path=/', 'x-apple-store-front': '143441' },
+    })
+  })
+  vi.stubGlobal('fetch', fetchApple)
+  const req = new Request('https://worker.example.com/apple/proxy', {
+    method: 'POST',
+    body: JSON.stringify({
+      url: 'https://init.itunes.apple.com/bag.xml',
+      method: 'GET',
+      headers: { Authorization: 'Bearer leaked', Cookie: 'sid=admin', 'X-Apple-Store-Front': '143441' },
+    }),
+  })
+  const response = await handleAppleProxy(req, env)
+  const payload = await response.json() as { headers: Record<string, string> }
+  expect(Object.keys(payload.headers).map(k => k.toLowerCase())).not.toContain('set-cookie')
+  expect(payload.headers['x-apple-store-front']).toBe('143441')
+})
+
+it('rejects an oversized upstream body instead of buffering it', async () => {
+  const big = 'x'.repeat(5 * 1024 * 1024)
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(big, { status: 200 })))
+  const response = await handleAppleProxy(request('GET'), env)
+  expect(response.status).toBe(413)
+})
+
+it('caps a chunked body that declares no content-length', async () => {
+  const chunk = new Uint8Array(1024 * 1024)
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      // No content-length: the cap has to be enforced while reading.
+      for (let i = 0; i < 6; i++) controller.enqueue(chunk)
+      controller.close()
+    },
+  })
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(body, { status: 200 })))
+  const response = await handleAppleProxy(request('GET'), env)
+  expect(response.status).toBe(413)
+})

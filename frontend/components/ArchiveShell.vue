@@ -272,15 +272,18 @@ async function load() {
   loadError.value = ''
   try {
     const { response, data } = await apiFetch('/r2/list', { method: 'GET' })
-    if (!response.ok || !Array.isArray(data?.assets)) throw new Error()
+    // Keep the status visible: "an empty archive" and "the Worker answered 502
+    // through the service worker" must not look the same to the user.
+    if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    if (!Array.isArray(data?.assets)) throw new Error(data?.error || '响应格式异常')
     assets.value = data.assets
     days.value = data.retentionDays ?? null
     policyInput.value = days.value ?? ''
     storage.value = data.storage || null
     const ids = new Set(assets.value.map(asset => asset.assetId))
     selectedIds.value = selectedIds.value.filter(id => ids.has(id))
-  } catch {
-    loadError.value = '无法加载 IPA 列表'
+  } catch (error) {
+    loadError.value = `无法加载 IPA 列表（${error?.message || '网络错误'}）`
   } finally {
     loading.value = false
   }

@@ -525,3 +525,72 @@ describe('StageError', () => {
     expect(err.retryable).toBe(false)
   })
 })
+
+describe('late abort after a completed upload', () => {
+  it('refuses to abort an upload whose asset is already ready and listed', async () => {
+    const { env, kv, r2Keys, aborted } = makeEnv()
+    const { body } = await initUpload(env, PART_SIZE)
+    // Complete the upload for real so the record flips to `ready`.
+    const complete = await handleUploadComplete(
+      new Request('https://w/r2/upload-complete', {
+        method: 'POST',
+        body: JSON.stringify({
+          uploadId: body.uploadId,
+          key: body.key,
+          size: PART_SIZE,
+          parts: [{ partNumber: 1, etag: 'etag-1', size: PART_SIZE }],
+        }),
+      }),
+      env,
+      ctx,
+    )
+    expect(complete.status).toBe(200)
+    expect(r2Keys.has(body.key)).toBe(true)
+    expect(kv.has(`asset:${body.assetId}`)).toBe(true)
+
+    // The browser retries abort after a complete it thought had failed. That
+    // must not delete the finished IPA out from under the archive list.
+    const late = await handleUploadAbort(
+      new Request('https://w/r2/upload-abort', {
+        method: 'POST',
+        body: JSON.stringify({ uploadId: body.uploadId, key: body.key }),
+      }),
+      env,
+    )
+    expect(late.status).toBe(409)
+    expect(((await late.json()) as any).code).toBe('upload-already-ready')
+    expect(r2Keys.has(body.key)).toBe(true)
+    expect(kv.has(`asset:${body.assetId}`)).toBe(true)
+    expect(aborted).toHaveLength(0)
+  })
+
+  it('keeps a finished asset even when the upload record cannot be finalized', async () => {
+    const { env, kv, r2Keys } = makeEnv()
+    const { body } = await initUpload(env, PART_SIZE)
+    const put = (env.KV as any).put
+    // Fail only the record write that carries stage 'ready' — the one that runs
+    // after the object already exists.
+    ;(env.KV as any).put = async (key: string, value: string) => {
+      if (key.startsWith('upload:') && value.includes('"stage":"ready"')) throw new Error('KV hiccup')
+      return put(key, value)
+    }
+    const resp = await handleUploadComplete(
+      new Request('https://w/r2/upload-complete', {
+        method: 'POST',
+        body: JSON.stringify({
+          uploadId: body.uploadId,
+          key: body.key,
+          size: PART_SIZE,
+          parts: [{ partNumber: 1, etag: 'etag-1', size: PART_SIZE }],
+        }),
+      }),
+      env,
+      ctx,
+    )
+    // The IPA is complete: the client must be told so instead of getting a 500
+    // and retrying an upload that already landed.
+    expect(resp.status).toBe(200)
+    expect(r2Keys.has(body.key)).toBe(true)
+    expect(kv.has(`asset:${body.assetId}`)).toBe(true)
+  })
+})

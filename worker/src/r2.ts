@@ -425,8 +425,15 @@ export async function handleUploadComplete(
   }
   await env.KV.put(`asset:${assetId}`, JSON.stringify(metadata))
 
-  record.stage = 'ready'
-  await saveUploadRecord(env, record)
+  // The object now exists and is described by `asset:`, so a failure in the
+  // bookkeeping below must not turn a complete upload into a 500 the client
+  // would retry (and which would already be listed by /r2/list).
+  try {
+    record.stage = 'ready'
+    await saveUploadRecord(env, record)
+  } catch (err) {
+    console.warn('upload record finalize failed (asset is complete):', err)
+  }
 
   const linkSegment = await buildLinkSegment(env, assetId, Date.now())
   return jsonResponse({
@@ -458,6 +465,14 @@ export async function handleUploadAbort(req: Request, env: Env): Promise<Respons
   if (!parseUploadKey(body.key)) {
     return stageErrorResponse(new StageError('invalid-key', 'R2 对象键无效', { status: 400 }))
   }
+  // A ready record means the object is a finished IPA that `asset:` already
+  // points at. A late abort (the browser's own retry after a failed complete)
+  // must not delete it out from under the archive list.
+  if (record?.stage === 'ready') {
+    return stageErrorResponse(
+      new StageError('upload-already-ready', '上传已完成，无法中止', { status: 409, stage: 'ready' })
+    )
+  }
 
   await abortQuietly(env, body.key, body.uploadId)
   // A completed-but-unrecorded object would otherwise be visible under the
@@ -483,19 +498,30 @@ export async function handleListAssets(_req: Request, env: Env): Promise<Respons
       prefix: 'asset:',
       cursor,
     })
-    for (const k of list.keys) {
+    // One KV read per asset is unavoidable (the index carries names only), but
+    // they are independent, so read a page concurrently instead of awaiting them
+    // one by one: 100 assets used to be 100 sequential round trips.
+    const rows = await Promise.all(list.keys.map(async (k) => {
       const id = k.name.slice('asset:'.length)
       const raw = await env.KV.get(k.name)
-      if (!raw) continue
+      if (!raw) return null
       try {
         const m = JSON.parse(raw) as AssetMetadata | null
-        if (!m?.r2Key) continue
-        const linkSegment = m.failed || (m.status && m.status !== 'ready')
-          ? null
-          : await buildLinkSegment(env, id, now)
-        assets.push({ ...m, assetId: id, linkSegment })
-      } catch {}
-    }
+        if (!m?.r2Key) return null
+        return { ...m, assetId: id }
+      } catch (err) {
+        // A record we cannot parse is still a record: report it instead of
+        // dropping it silently, so the list and the delete path agree.
+        console.warn('asset metadata unreadable:', k.name)
+        return null
+      }
+    }))
+    const ready = rows.filter((row): row is AssetMetadata & { assetId: string } => row !== null)
+    const segments = await Promise.all(ready.map(row =>
+      row.failed || (row.status && row.status !== 'ready')
+        ? Promise.resolve(null)
+        : buildLinkSegment(env, row.assetId, now)))
+    ready.forEach((row, index) => assets.push({ ...row, linkSegment: segments[index]! }))
     cursor = list.list_complete ? undefined : list.cursor
   } while (cursor)
 
@@ -619,5 +645,16 @@ export async function handleAssetExport(req: Request, env: Env, assetId: string)
     return jsonResponse({ error: 'IPA 已不存在' }, { status: 404 })
   }
   const segment = await buildLinkSegment(env, assetId, Date.now())
-  return Response.redirect(new URL(`/d/${segment}.ipa`, req.url), 302)
+  // Build the response by hand instead of Response.redirect(): the export route
+  // is a GET reached from an <a href>, and Response.redirect() would hand back a
+  // response whose body/headers are derived from a fixed URL while the request
+  // body is still unconsumed, which newer runtimes reject outright. The Location
+  // header is unambiguous and keeps the same 302 semantics.
+  return new Response(null, {
+    status: 302,
+    headers: {
+      location: new URL(`/d/${segment}.ipa`, req.url).toString(),
+      'cache-control': 'no-store',
+    },
+  })
 }

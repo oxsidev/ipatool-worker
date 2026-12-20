@@ -106,13 +106,20 @@ export function useAppleAccountManager() {
         accountInfo: result.accountInfo,
         headerRegion: result.region,
       })
-      await saveAppleAccount({
-        email,
-        password,
-        dsPersonId: result.dsPersonId,
-        passwordToken: result.passwordToken,
-        region: identified.region || result.region || '',
-      })
+      try {
+        await saveAppleAccount({
+          email,
+          password,
+          dsPersonId: result.dsPersonId,
+          passwordToken: result.passwordToken,
+          region: identified.region || result.region || '',
+        })
+      } catch {
+        // Never report success for an account that was not persisted.
+        verifyError.value = '账号验证成功，但浏览器无法保存（存储空间不足或被禁用）'
+        verifyResult.value = result
+        return null
+      }
 
       await refreshAccounts()
       verifyResult.value = result
