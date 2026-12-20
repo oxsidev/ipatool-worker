@@ -183,6 +183,7 @@
                   <span class="progress-head__percent">{{ Math.round(progressPercent) }}%</span>
                 </div>
                 <ProgressBar :value="progressPercent" />
+                <AppleLoginRetry :retry="retry" @cancel="cancelLogin" />
                 <pre
                   v-if="logs"
                   class="progress-log"
@@ -266,6 +267,8 @@
 </template>
 
 <script setup>
+import AppleLoginRetry from './AppleLoginRetry.vue'
+import { useAppleLoginRetry } from '../composables/useAppleLoginRetry.js'
 import { ref, computed, reactive, onMounted, watch } from 'vue'
 import AccountSelector from './AccountSelector.vue'
 import VersionSelectList from './VersionSelectList.vue'
@@ -279,6 +282,7 @@ import { Search } from './icons.js'
 
 defineEmits(['navigate-settings'])
 
+const { retry, start: startLogin, cancel: cancelLogin } = useAppleLoginRetry()
 const accountManager = useAppleAccountManager()
 const selectedAccount = ref('')
 const currentRegion = ref('US')
@@ -426,6 +430,7 @@ async function startDownload() {
   progressPercent.value = 0
   progressStage.value = '准备中…'
   logs.value = ''
+  const login = startLogin()
 
   try {
     const email = selectedAccount.value
@@ -438,6 +443,7 @@ async function startDownload() {
       email: creds.email,
       applePassword: creds.password,
       mfa: '',
+      login,
       appIdentifier: appId,
       appVerId,
       savedAuth: creds.dsPersonId && creds.passwordToken ? {
@@ -465,18 +471,17 @@ async function startDownload() {
     progressStage.value = '完成！'
     progressPercent.value = 100
   } catch (e) {
-    if (e.purchaseRequired) {
+    if (login.signal.aborted) {
+      showProgress.value = false
+      downloadError.value = '已取消 Apple 登录'
+    } else if (e.purchaseRequired) {
       purchaseRequired.value = true
       purchaseMessage.value = e.message
       downloadError.value = ''
     } else {
-      downloadError.value = e.message || '下载失败'
-      if (e.appleResult) {
-        const msg = e.appleResult.customerMessage || ''
-        if (msg.includes('验证码') || msg.includes('verification') || msg.includes('two-factor')) {
-          downloadError.value = 'Apple 账号需要二次验证。请到设置页重新登录该账号并提供验证码。'
-        }
-      }
+      downloadError.value = e.appleResult?.loginFailure === 'mfa'
+        ? 'Apple 账号需要二次验证，请到设置页重新登录该账号并提供验证码'
+        : (e.message || '下载失败').replace(/[。.!！]+$/, '')
     }
   } finally {
     downloading.value = false

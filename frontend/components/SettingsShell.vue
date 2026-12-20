@@ -137,13 +137,15 @@
                 {{ addForm.verifying ? '验证中…' : '验证并添加' }}
               </MobileButton>
               <MobileButton
+                v-if="!retry"
                 type="default"
                 size="small"
-                @click="resetAddForm"
+                @click="addForm.verifying ? cancelLogin() : resetAddForm()"
               >
                 取消
               </MobileButton>
             </div>
+            <AppleLoginRetry :retry="retry" @cancel="cancelLogin" />
             <p
               v-if="addForm.error"
               class="form-error"
@@ -151,7 +153,7 @@
               {{ addForm.error }}
             </p>
             <p class="form-hint">
-              如果账号已开启双重认证，提交后 Apple 会自动将验证码推送至您的受信任设备，届时请在上述输入框中填写验证码并重新点击“验证并添加”。
+              如果账号已开启双重认证，提交后 Apple 会自动将验证码推送至您的受信任设备，届时请在上述输入框中填写验证码并重新点击“验证并添加”
             </p>
           </div>
         </div>
@@ -248,6 +250,8 @@
 </template>
 
 <script setup>
+import AppleLoginRetry from './AppleLoginRetry.vue'
+import { useAppleLoginRetry } from '../composables/useAppleLoginRetry.js'
 /* global __APP_VERSION__ */
 import { onMounted, reactive, ref } from 'vue'
 import { useAppStore } from '@/stores/app'
@@ -268,6 +272,7 @@ import { useDark } from '../composables/useDark'
 const emit = defineEmits(['logout', 'navigate-to-appearance'])
 const appStore = useAppStore()
 const { darkModeLabel } = useDark()
+const { retry, start: startLogin, cancel: cancelLogin } = useAppleLoginRetry()
 const accountManager = useAppleAccountManager()
 const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'dev'
 
@@ -319,21 +324,19 @@ function resetAddForm() {
 }
 
 async function onAddAccount() {
+  if (addForm.verifying) return
+  const login = startLogin()
   addForm.error = ''
   addForm.verifying = true
   try {
     const store = new Store()
-    const result = await store.authenticate(addForm.email, addForm.password, addForm.mfa || '')
+    const result = await store.authenticate(addForm.email, addForm.password, addForm.mfa || '', login)
 
+    login.signal.throwIfAborted()
     if (result._state !== 'success') {
       const msg = result.customerMessage || ''
       const ft = result.failureType || ''
-      const isMfaRequired =
-        msg.includes('验证码') || msg.includes('verification') ||
-        msg.includes('two-factor') || msg.includes('two step') ||
-        ft === '-5000'
-
-      if (isMfaRequired) {
+      if (result.loginFailure === 'mfa') {
         addForm.needsMfa = true
         const hasMfaCode = addForm.mfa && addForm.mfa.trim() !== ''
         addForm.error = hasMfaCode
@@ -357,7 +360,7 @@ async function onAddAccount() {
     await refreshAccounts()
     Toast.success('Apple 账号已添加')
   } catch (e) {
-    addForm.error = e.message || '验证失败'
+    addForm.error = login.signal.aborted ? '已取消 Apple 登录' : (e.message || '验证失败').replace(/[。.!！]+$/, '')
   } finally {
     addForm.verifying = false
   }

@@ -5,6 +5,7 @@
 //
 // Reference: server/src/apple_auth.rs (the Rust impl this is a 1:1 port of)
 
+import { retryAppleLogin } from './appleLoginRetry.js'
 import { buildPlist, parsePlist } from './plist.js'
 
 const USER_AGENT = 'Configurator/2.17 (Macintosh; OS X 15.2; 24C5089c) AppleWebKit/0620.1.16.11.6'
@@ -38,10 +39,11 @@ function base64ToBytes(b64) {
 
 // The Worker signs the exact body it forwards, so `sapSignature` is a request
 // to sign — never a signature computed here.
-async function proxyFetch({ url, method = 'GET', headers = {}, bodyBytes, sapSignature = false }) {
+async function proxyFetch({ url, method = 'GET', headers = {}, bodyBytes, sapSignature = false, signal }) {
   const resp = await fetch('/apple/proxy', {
     method: 'POST',
     credentials: 'include',
+    signal,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       url,
@@ -50,6 +52,9 @@ async function proxyFetch({ url, method = 'GET', headers = {}, bodyBytes, sapSig
       body: bodyBytes ? bytesToBase64(bodyBytes) : undefined,
       sapSignature: sapSignature || undefined,
     }),
+  }).catch((error) => {
+    if (error instanceof TypeError) error.network = true
+    throw error
   })
   if (!resp.ok) {
     const txt = await resp.text().catch(() => '')
@@ -64,7 +69,9 @@ async function proxyFetch({ url, method = 'GET', headers = {}, bodyBytes, sapSig
         ? `Apple 登录签名失败（${detail.step || 'sign'}）：${sapHint(detail)}`
         : `apple proxy ${resp.status}: ${txt}`
     )
+    err.proxy = true
     err.status = resp.status
+    err.retryAfter = resp.headers.get('Retry-After')
     err.sap = detail?.error === 'sap unavailable' ? detail : undefined
     throw err
   }
@@ -131,26 +138,38 @@ export class Store {
     this.guid = generateGuid()
   }
 
-  async _resolveAuthEndpoint() {
+  async _resolveAuthEndpoint(signal) {
     const url = `https://init.itunes.apple.com/bag.xml?guid=${this.guid}`
     const r = await proxyFetch({
       url,
+      signal,
       method: 'GET',
       headers: { 'User-Agent': USER_AGENT, Accept: 'application/xml' },
     })
-    if (r.status !== 200) throw new Error(`bag returned ${r.status}`)
+    if (r.status !== 200) {
+      throw Object.assign(new Error(`bag returned ${r.status}`), {
+        status: r.status,
+        retryAfter: r.headers['retry-after'],
+      })
+    }
     const parsed = parsePlist(utf8(r.body))
     const ep = parsed?.urlBag?.authenticateAccount
     if (!ep) throw new Error('bag missing urlBag.authenticateAccount')
     return ep
   }
 
-  async authenticate(email, password, mfa) {
+  authenticate(email, password, mfa, options) {
+    return retryAppleLogin(() => this._authenticateOnce(email, password, mfa, options?.signal), options)
+  }
+
+  async _authenticateOnce(email, password, mfa, signal) {
     const fallback = `https://auth.itunes.apple.com/auth/v1/native/fast?guid=${this.guid}`
     let endpoint
     try {
-      endpoint = await this._resolveAuthEndpoint()
+      endpoint = await this._resolveAuthEndpoint(signal)
     } catch (e) {
+      signal?.throwIfAborted()
+      if (e.status === 429) throw e
       console.warn('bag resolve failed, falling back:', e)
       endpoint = fallback
     }
@@ -160,6 +179,7 @@ export class Store {
     const cleanMfa = (mfa || '').replace(/\s+/g, '')
 
     for (let attempt = 1; attempt <= 4; attempt++) {
+      signal?.throwIfAborted()
       const combinedPassword = password + cleanMfa
       const bodyXml = buildPlist({
         appleId: email,
@@ -185,6 +205,7 @@ export class Store {
         // separate step from the request so a signing failure is reported as
         // such instead of looking like bad credentials.
         sapSignature: true,
+        signal,
       }).catch((e) => {
         if (!e.sap) throw e
         return { _state: 'failure', failureType: 'SapSigningError', customerMessage: e.message }
@@ -216,31 +237,29 @@ export class Store {
         }
       }
 
+      const transportFailure = {
+        status: r.status,
+        retryAfter: r.headers['retry-after'],
+      }
       let result
       try {
         result = parsePlist(utf8(r.body))
       } catch (e) {
         return {
           _state: 'failure',
+          ...transportFailure,
           failureType: 'ParseError',
           customerMessage: '无法解析 Apple 的响应，请稍后重试',
         }
       }
       if (inferredRegion) result.region = inferredRegion
 
-      const failureType = result?.failureType || ''
-      // Apple sometimes returns -5000 on first attempt even with correct password;
-      // automatically retry once.
-      if (attempt === 1 && failureType === '-5000') {
-        lastResult = result
-        continue
-      }
-      lastResult = result
+      lastResult = r.status >= 400 ? { ...result, ...transportFailure } : result
       break
     }
 
     const out = { ...lastResult }
-    const success = lastResult.dsPersonId || lastResult.passwordToken
+    const success = !lastResult.status && (lastResult.dsPersonId || lastResult.passwordToken)
     if (success) {
       out._state = 'success'
       const ai = lastResult.accountInfo || {}
