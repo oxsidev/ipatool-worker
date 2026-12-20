@@ -25,9 +25,19 @@
           class="account-picker-fused"
           :accounts="accountManager.accounts.value"
           :account-regions="accountRegionsMap"
+          :default-email="defaultEmail"
+          :default-feedback="defaultFeedback"
           @add-account="$emit('navigate-settings')"
           @select="onAccountSelect"
+          @set-default="onSetDefault"
         />
+        <p
+          v-if="accountManager.accounts.value.length"
+          class="region-scope"
+          role="status"
+        >
+          {{ regionScopeText }}
+        </p>
       </div>
     </div>
 
@@ -67,6 +77,7 @@
               <p class="result-item__dev">{{ app.artistName }}</p>
               <div class="result-item__meta">
                 <span class="result-item__tag">{{ getCategory(app) }}</span>
+                <span class="result-item__tag">{{ regionLabel(app.storeRegion) }}</span>
                 <span class="result-item__tag">v{{ app.version }}</span>
                 <span class="result-item__tag">{{ getSizeLabel(app) }}</span>
                 <span class="result-item__tag result-item__tag--price">{{ getPriceLabel(app) }}</span>
@@ -103,6 +114,12 @@
             搜索应用开始使用
           </p>
         </div>
+
+        <DownloadHistoryPanel
+          :items="historyItems"
+          :phase="historyPhase"
+          @clear="clearHistory"
+        />
       </div>
     </div>
 
@@ -155,29 +172,14 @@
                 请先在设置中添加 Apple 账号
               </p>
 
-              <!-- 购买提示 -->
-              <div
-                v-if="purchaseRequired"
-                class="status-panel status-panel--warning"
-              >
-                <div class="status-panel__title">
-                  ⚠️ 需要购买
-                </div>
-                <p class="status-panel__text">
-                  {{ purchaseMessage }}
-                </p>
-                <MobileButton
-                  type="primary"
-                  size="medium"
-                  block
-                  @click="openAppStore"
-                >
-                  前往 App Store 购买
-                </MobileButton>
-                <p class="status-panel__hint">
-                  购买后请返回重新尝试下载
-                </p>
-              </div>
+              <PurchaseStatusCard
+                :status="purchaseView"
+                :phase="purchasePhase"
+                :records="purchaseRecords"
+                :disabled="!selectedAccount || downloading"
+                @check="checkPurchase"
+                @open-store="openAppStore"
+              />
 
               <!-- 进度面板 -->
               <div
@@ -282,21 +284,44 @@ import AppleLoginRetry from './AppleLoginRetry.vue'
 import { useAppleLoginRetry } from '../composables/useAppleLoginRetry.js'
 import { ref, computed, reactive, onMounted, watch } from 'vue'
 import AccountSelector from './AccountSelector.vue'
+import DownloadHistoryPanel from './DownloadHistoryPanel.vue'
+import PurchaseStatusCard from './PurchaseStatusCard.vue'
 import VersionSelectList from './VersionSelectList.vue'
 import MobileInput from './MobileInput.vue'
 import MobileButton from './MobileButton.vue'
 import ProgressBar from './ProgressBar.vue'
 import { useAppleAccountManager } from '../composables/useAppleAccountManager.js'
 import { runPipeline } from '../utils/ipaPipeline.js'
-import { lookupApp, searchApps } from '../utils/appleApi.js'
+import { Store, lookupApp, searchApps } from '../utils/appleApi.js'
 import { Search } from './icons.js'
+import {
+  bindAccountRegion,
+  readDefaultAccount,
+  resolveSelectedAccount,
+  writeDefaultAccount,
+} from '../utils/accountSelection.js'
+import { describeLoginFailure, loginFailureText } from '../utils/loginFailureDetail.js'
+import { catalogRequests, formatRegionLabel } from '../utils/regionIdentity.js'
+import {
+  classifyPurchaseStatus,
+  listPurchaseRecords,
+  purchaseAttemptPlan,
+  rememberPurchaseRecord,
+} from '../utils/purchaseStatus.js'
+import {
+  appendDownloadHistory,
+  clearDownloadHistory,
+  listDownloadHistory,
+} from '../utils/downloadHistory.js'
 
 defineEmits(['navigate-settings'])
 
 const { retry, start: startLogin, cancel: cancelLogin } = useAppleLoginRetry()
 const accountManager = useAppleAccountManager()
 const selectedAccount = ref('')
-const currentRegion = ref('US')
+const defaultEmail = ref(readDefaultAccount(localStorage))
+const defaultFeedback = ref({ email: '', phase: 'idle', text: '' })
+const currentRegion = ref('')
 const selectedApp = ref(null)
 const selectedVersionId = ref('')
 const downloading = ref(false)
@@ -310,7 +335,11 @@ const downloadError = ref('')
 // "下载失败". '' when the error has no stage information.
 const downloadErrorStage = ref('')
 const purchaseRequired = ref(false)
-const purchaseMessage = ref('')
+const purchaseView = ref(null)
+const purchasePhase = ref('idle')
+const purchaseRecords = ref([])
+const historyItems = ref([])
+const historyPhase = ref('idle')
 
 // 搜索状态
 const searchQuery = ref('')
@@ -324,35 +353,85 @@ async function loadAllAccountRegions() {
   for (const email of accountManager.accounts.value) {
     try {
       const creds = await accountManager.getAccountCredentials(email)
-      if (creds?.region) accountRegionsMap[email] = creds.region
-    } catch { /* ignore */ }
+      accountRegionsMap[email] = creds?.region || ''
+    } catch {
+      accountRegionsMap[email] = ''
+    }
   }
+  if (selectedAccount.value) applyRegion(selectedAccount.value, { research: false })
 }
 
 const canDownload = computed(() => {
   return selectedAccount.value && selectedApp.value && accountManager.unlocked.value && !downloading.value
 })
 
+const regionScopeText = computed(() => {
+  if (!selectedAccount.value) return '请选择账号后再查询'
+  if (!currentRegion.value) return '区域范围未识别，已停止查询'
+  return `区域范围 ${formatRegionLabel(currentRegion.value)}，只查询该区`
+})
+
+function regionLabel(region) {
+  return formatRegionLabel(region)
+}
+
+function refreshPurchaseRecords() {
+  const appId = String(selectedApp.value?.trackId || '')
+  purchaseRecords.value = listPurchaseRecords(localStorage).filter((record) => !appId || record.appId === appId)
+}
+
+function refreshHistory() {
+  historyItems.value = listDownloadHistory(localStorage)
+}
+
+function resetPurchaseView() {
+  purchaseRequired.value = false
+  purchaseView.value = null
+  purchasePhase.value = 'idle'
+}
+
+function applyRegion(email, { research }) {
+  currentRegion.value = bindAccountRegion(email, accountRegionsMap).region
+  if (research && searchQuery.value.trim()) handleSearch()
+}
+
+function onSetDefault(email) {
+  defaultFeedback.value = { email, phase: 'saving', text: '处理中' }
+  try {
+    defaultEmail.value = writeDefaultAccount(email, accountManager.accounts.value, localStorage)
+    defaultFeedback.value = { email, phase: 'success', text: '已设为默认' }
+  } catch {
+    defaultFeedback.value = { email, phase: 'error', text: '设置失败' }
+  }
+}
+
 onMounted(async () => {
   await accountManager.refreshState()
   await loadAllAccountRegions()
+  refreshHistory()
+  refreshPurchaseRecords()
 })
 
 async function onAccountSelect(email) {
   selectedAccount.value = email
-  try {
-    const creds = await accountManager.getAccountCredentials(email)
-    if (creds) currentRegion.value = creds.region || 'US'
-  } catch {
-    currentRegion.value = 'US'
-  }
+  resetPurchaseView()
+  applyRegion(email, { research: true })
 }
 
-// 自动选择第一个账号
 watch(() => accountManager.accounts.value, (accounts) => {
-  if (accounts.length > 0 && !selectedAccount.value) {
-    selectedAccount.value = accounts[0]
-    onAccountSelect(accounts[0])
+  if (!accounts.length) {
+    selectedAccount.value = ''
+    applyRegion('', { research: false })
+    return
+  }
+  const next = resolveSelectedAccount({
+    accounts,
+    defaultEmail: defaultEmail.value || readDefaultAccount(localStorage),
+    current: selectedAccount.value,
+  })
+  if (next !== selectedAccount.value) {
+    selectedAccount.value = next
+    applyRegion(next, { research: false })
   }
 }, { immediate: true })
 
@@ -373,21 +452,33 @@ function handleSearch() {
   searchDebounce = setTimeout(() => doSearch(term), 400)
 }
 
+let searchToken = 0
+
 async function doSearch(term) {
-  searching.value = true
+  const token = ++searchToken
+  const requests = catalogRequests(currentRegion.value)
   searchError.value = ''
+  if (requests.length !== 1) {
+    searchResults.value = []
+    searchError.value = '账号地区未识别，已停止查询'
+    searching.value = false
+    return
+  }
+  searching.value = true
   searchResults.value = []
   try {
-    if (/^\d+$/.test(term)) {
-      searchResults.value = await lookupApp(term, currentRegion.value)
-    } else {
-      searchResults.value = await searchApps(term, currentRegion.value, 12)
-    }
+    const country = requests[0].country
+    const rows = /^\d+$/.test(term)
+      ? await lookupApp(term, country)
+      : await searchApps(term, country, 12)
+    if (token !== searchToken) return
+    searchResults.value = (rows || []).map((app) => ({ ...app, storeRegion: country }))
   } catch (e) {
-    searchError.value = e.message || 'Apple 搜索失败，请稍后重试'
+    if (token !== searchToken) return
+    searchError.value = (e.message || 'Apple 搜索失败，请稍后重试').replace(/[。.!！]+$/, '')
     searchResults.value = []
   } finally {
-    searching.value = false
+    if (token === searchToken) searching.value = false
   }
 }
 
@@ -395,9 +486,9 @@ function selectApp(app) {
   selectedApp.value = app
   downloadResult.value = null
   downloadError.value = ''
-  purchaseRequired.value = false
-  purchaseMessage.value = ''
   showProgress.value = false
+  resetPurchaseView()
+  refreshPurchaseRecords()
 }
 
 function clearSelectedApp() {
@@ -433,19 +524,108 @@ function getPriceLabel(app) {
   return app.formattedPrice
 }
 
+function rememberOutcome(state) {
+  const app = selectedApp.value
+  if (!app || (state !== 'purchased' && state !== 'not-purchased')) return
+  try {
+    rememberPurchaseRecord({
+      appName: app.trackName || '未知应用',
+      appId: String(app.trackId || ''),
+      version: app.version || '',
+      accountRegion: currentRegion.value,
+      state,
+    }, localStorage)
+    refreshPurchaseRecords()
+  } catch {
+    // A local record is optional. The download result still stands.
+  }
+}
+
+function recordDownload(resultCode, version) {
+  const app = selectedApp.value
+  if (!app?.trackName) return
+  try {
+    historyItems.value = appendDownloadHistory({
+      appName: app.trackName,
+      version: version || app.version || '',
+      accountRegion: currentRegion.value,
+      result: resultCode,
+    }, localStorage)
+  } catch {
+    historyPhase.value = 'error'
+  }
+}
+
+async function checkPurchase() {
+  if (purchaseAttemptPlan({ automatic: false, inFlight: purchasePhase.value === 'loading' }) !== 'once') return
+  if (!selectedApp.value || !selectedAccount.value) return
+  purchasePhase.value = 'loading'
+  purchaseRequired.value = false
+  try {
+    const creds = await accountManager.getAccountCredentials(selectedAccount.value)
+    if (!creds?.dsPersonId || !creds?.passwordToken) {
+      purchaseView.value = classifyPurchaseStatus({ failureType: '2042', customerMessage: '登录已过期' })
+      purchasePhase.value = 'error'
+      return
+    }
+    const store = new Store()
+    let result
+    try {
+      result = await store.downloadProduct(
+        String(selectedApp.value.trackId),
+        selectedVersionId.value || undefined,
+        { dsPersonId: creds.dsPersonId, passwordToken: creds.passwordToken },
+      )
+    } catch (error) {
+      result = {
+        _state: 'failure',
+        status: error.status,
+        code: error.code,
+        network: error.network,
+        customerMessage: error.message,
+      }
+    }
+    const status = classifyPurchaseStatus(result)
+    purchaseView.value = status
+    purchaseRequired.value = status.state === 'not-purchased'
+    if (status.state === 'purchased' || status.state === 'not-purchased') rememberOutcome(status.state)
+    purchasePhase.value = status.state === 'unknown' || status.state === 'session-expired' ? 'error' : 'success'
+  } catch (error) {
+    purchaseView.value = classifyPurchaseStatus({
+      customerMessage: error.message,
+      code: error.code,
+      network: error.network,
+    })
+    purchasePhase.value = 'error'
+  }
+}
+
+async function clearHistory() {
+  if (historyPhase.value === 'loading') return
+  historyPhase.value = 'loading'
+  try {
+    clearDownloadHistory(localStorage)
+    historyItems.value = []
+    historyPhase.value = 'success'
+  } catch {
+    historyPhase.value = 'error'
+  }
+}
+
 async function startDownload() {
   if (!canDownload.value) return
   downloadError.value = ''
   downloadErrorStage.value = ''
   downloadResult.value = null
-  purchaseRequired.value = false
-  purchaseMessage.value = ''
+  resetPurchaseView()
   downloading.value = true
   showProgress.value = true
   progressPercent.value = 0
   progressStage.value = '准备中…'
   logs.value = ''
   const login = startLogin()
+  let historyResult = 'failed'
+  let historyVersion = ''
 
   try {
     const email = selectedAccount.value
@@ -472,6 +652,10 @@ async function startDownload() {
             passwordToken: newAuth.passwordToken,
             region: newAuth.region || creds.region,
           })
+          if (newAuth.region) {
+            accountRegionsMap[email] = newAuth.region
+            if (selectedAccount.value === email) currentRegion.value = bindAccountRegion(email, accountRegionsMap).region
+          }
         } catch (e) {
           console.warn('更新凭据失败:', e)
         }
@@ -483,31 +667,46 @@ async function startDownload() {
       },
     })
     downloadResult.value = result
-    progressStage.value = '完成！'
+    progressStage.value = '完成'
     progressPercent.value = 100
+    historyResult = 'success'
+    historyVersion = result.version || ''
+    rememberOutcome('purchased')
   } catch (e) {
+    const status = e.appleResult ? classifyPurchaseStatus(e.appleResult) : null
     if (login.signal.aborted) {
       showProgress.value = false
       downloadError.value = '已取消 Apple 登录'
-    } else if (e.purchaseRequired) {
-      purchaseRequired.value = true
-      purchaseMessage.value = e.message
+      historyResult = 'cancelled'
+    } else if (status && status.state !== 'purchased' && (e.purchaseState || e.purchaseRequired)) {
+      purchaseView.value = status
+      purchaseRequired.value = status.state === 'not-purchased'
+      purchasePhase.value = status.state === 'unknown' || status.state === 'session-expired' ? 'error' : 'success'
+      rememberOutcome(status.state)
+      historyResult = status.state === 'not-purchased' || status.state === 'session-expired' || status.state === 'unknown'
+        ? status.state
+        : 'failed'
       downloadError.value = ''
       downloadErrorStage.value = ''
-    } else if (e.appleResult?.loginFailure === 'mfa') {
-      // Retryable login failures never replay an MFA prompt, so this account
-      // has to be re-authorized from settings.
+      progressStage.value = `${e.stageLabel || '下载'}失败`
+    } else if (e.stage === 'authorize') {
       downloadErrorStage.value = e.stageLabel || ''
-      downloadError.value = 'Apple 账号需要二次验证，请到设置页重新登录该账号并提供验证码'
+      const source = e.appleResult || { customerMessage: e.message }
+      const detail = describeLoginFailure(source)
+      downloadError.value = detail.kind === 'unknown'
+        ? (e.message || '下载失败').replace(/[。.!！]+$/, '')
+        : loginFailureText(source)
       progressStage.value = `${downloadErrorStage.value || '下载'}失败`
+      historyResult = detail.kind === 'expired' || detail.kind === 'locked' || detail.kind === 'mfa'
+        ? 'session-expired'
+        : 'failed'
     } else {
       downloadErrorStage.value = e.stageLabel || ''
       downloadError.value = (e.message || '下载失败').replace(/[。.!！]+$/, '')
-      // Leave the progress panel showing the stage that failed so the log and
-      // the error panel agree on where it stopped.
       progressStage.value = `${downloadErrorStage.value || '下载'}失败`
     }
   } finally {
+    recordDownload(historyResult, historyVersion)
     downloading.value = false
   }
 }
@@ -558,6 +757,13 @@ async function startDownload() {
 
 .search-input__icon {
   color: var(--color-text-muted);
+}
+
+.region-scope {
+  margin: var(--space-2) 0 0;
+  color: var(--color-text);
+  font-size: var(--font-size-caption);
+  font-weight: 600;
 }
 
 .account-picker-fused {

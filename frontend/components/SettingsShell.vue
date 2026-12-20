@@ -70,12 +70,26 @@
               <div class="sr-icon sr-icon--apple">
                 🍎
               </div>
-              <div class="sr-label">
-                {{ email }}
+              <div class="sr-copy-block">
+                <div class="sr-label">
+                  {{ email }}
+                </div>
+                <div class="sr-region">
+                  {{ regionText(email) }}
+                </div>
               </div>
             </div>
             <div class="sr-right">
               <button
+                type="button"
+                class="sr-btn sr-btn--default"
+                :disabled="defaultFeedback.email === email && defaultFeedback.phase === 'saving'"
+                @click.stop="onSetDefault(email)"
+              >
+                {{ defaultButtonText(email) }}
+              </button>
+              <button
+                type="button"
                 class="sr-btn sr-btn--delete"
                 @click.stop="onDeleteAccount(email)"
               >
@@ -263,10 +277,18 @@ import {
   listAppleAccounts,
   deleteAppleAccount,
   saveAppleAccount,
+  loadAppleAccount,
   isUnlocked,
 } from '../utils/credentials.js'
 import { Store } from '../utils/appleApi.js'
 import { Toast } from './MobileToast.vue'
+import { loginFailureText } from '../utils/loginFailureDetail.js'
+import { identifyStoreRegion, formatRegionLabel } from '../utils/regionIdentity.js'
+import {
+  forgetDefaultAccount,
+  readDefaultAccount,
+  writeDefaultAccount,
+} from '../utils/accountSelection.js'
 import { useDark } from '../composables/useDark'
 
 const emit = defineEmits(['logout', 'navigate-to-appearance'])
@@ -278,6 +300,9 @@ const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'd
 
 const encryptionReady = ref(false)
 const appleEmails = ref([])
+const accountRegions = ref({})
+const defaultEmail = ref('')
+const defaultFeedback = ref({ email: '', phase: 'idle', text: '' })
 const showAddForm = ref(false)
 const addForm = reactive({
   email: '',
@@ -288,11 +313,45 @@ const addForm = reactive({
   error: ''
 })
 
+function regionText(email) {
+  return formatRegionLabel(accountRegions.value[email])
+}
+
+function defaultButtonText(email) {
+  const feedback = defaultFeedback.value
+  if (feedback.email === email && feedback.phase === 'saving') return '处理中'
+  if (feedback.email === email && feedback.phase === 'error') return '设置失败'
+  if (feedback.email === email && feedback.phase === 'success') return '已设为默认'
+  if (defaultEmail.value === email) return '已是默认'
+  return '设为默认'
+}
+
 async function refreshAccounts() {
   try {
     appleEmails.value = await listAppleAccounts()
   } catch {
     appleEmails.value = []
+  }
+  defaultEmail.value = readDefaultAccount(localStorage)
+  const regions = {}
+  for (const email of appleEmails.value) {
+    try {
+      const creds = await loadAppleAccount(email)
+      regions[email] = creds?.region || ''
+    } catch {
+      regions[email] = ''
+    }
+  }
+  accountRegions.value = regions
+}
+
+function onSetDefault(email) {
+  defaultFeedback.value = { email, phase: 'saving', text: '处理中' }
+  try {
+    defaultEmail.value = writeDefaultAccount(email, appleEmails.value, localStorage)
+    defaultFeedback.value = { email, phase: 'success', text: '已设为默认' }
+  } catch {
+    defaultFeedback.value = { email, phase: 'error', text: '设置失败' }
   }
 }
 
@@ -310,6 +369,7 @@ async function refreshState() {
 async function onDeleteAccount(email) {
   if (!confirm(`删除 ${email}？`)) return
   await deleteAppleAccount(email)
+  forgetDefaultAccount(email, localStorage)
   await refreshAccounts()
 }
 
@@ -334,26 +394,26 @@ async function onAddAccount() {
 
     login.signal.throwIfAborted()
     if (result._state !== 'success') {
-      const msg = result.customerMessage || ''
-      const ft = result.failureType || ''
-      if (result.loginFailure === 'mfa') {
+      const detailText = loginFailureText(result)
+      if (result.failureType === '-5000' || result.failureType === -5000 || /验证码|mfa|verification/i.test(detailText)) {
         addForm.needsMfa = true
-        const hasMfaCode = addForm.mfa && addForm.mfa.trim() !== ''
-        addForm.error = hasMfaCode
-          ? '验证码不正确，请确认后重试'
-          : '此账号需要二次验证码。Apple 已将验证码推送至您的受信任设备，请输入后点击“验证并添加”'
-      } else {
-        addForm.error = msg || `登录失败: ${ft || '未知错误'}`
       }
+      addForm.error = addForm.mfa.trim() && /验证码/.test(detailText)
+        ? '需要验证码：验证码不正确，请核对受信任设备上的新验证码后重新提交'
+        : detailText
       return
     }
 
+    const identified = identifyStoreRegion({
+      accountInfo: result.accountInfo,
+      headerRegion: result.region,
+    })
     await saveAppleAccount({
       email: addForm.email,
       password: addForm.password,
       dsPersonId: result.dsPersonId,
       passwordToken: result.passwordToken,
-      region: result.region || 'US',
+      region: identified.region || result.region || '',
     })
 
     resetAddForm()
@@ -539,6 +599,10 @@ onMounted(async () => {
   background: var(--color-bg-tag);
 }
 
+.sr-copy-block {
+  min-width: 0;
+}
+
 .sr-label {
   overflow: hidden;
   color: var(--color-text);
@@ -546,6 +610,11 @@ onMounted(async () => {
   font-weight: 500;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.sr-region {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-caption);
 }
 
 .sr-label--brand {
@@ -597,6 +666,17 @@ onMounted(async () => {
 
 .sr-btn--delete {
   color: var(--color-danger);
+}
+
+.sr-btn--default {
+  width: auto;
+  padding: 0 8px;
+  color: var(--color-text);
+  font-size: var(--font-size-caption);
+}
+
+.sr-btn--default:disabled {
+  color: var(--color-text-muted);
 }
 
 .add-account-form {

@@ -15,6 +15,8 @@ import {
   ensureInitialized,
 } from '../utils/credentials.js'
 import { Store } from '../utils/appleApi.js'
+import { loginFailureText } from '../utils/loginFailureDetail.js'
+import { identifyStoreRegion } from '../utils/regionIdentity.js'
 
 // -- module-level singleton state --
 const accounts = ref([])
@@ -87,18 +89,21 @@ export function useAppleAccountManager() {
       login?.signal?.throwIfAborted()
 
       if (result._state !== 'success') {
-        const msg = result.customerMessage || ''
-        verifyError.value = msg || 'Apple 登录失败，请核对账号信息后重试'
+        verifyError.value = loginFailureText(result)
         verifyResult.value = result
         return null
       }
 
+      const identified = identifyStoreRegion({
+        accountInfo: result.accountInfo,
+        headerRegion: result.region,
+      })
       await saveAppleAccount({
         email,
         password,
         dsPersonId: result.dsPersonId,
         passwordToken: result.passwordToken,
-        region: result.region || 'US',
+        region: identified.region || result.region || '',
       })
 
       await refreshAccounts()

@@ -35,6 +35,7 @@ export class PipelineError extends Error {
     this.cause = options.cause
     this.appleResult = options.appleResult
     this.purchaseRequired = Boolean(options.purchaseRequired)
+    this.purchaseState = options.purchaseState || ''
   }
 
   /** What the user sees: the failing step, then the reason. */
@@ -54,6 +55,7 @@ export async function runStage(stage, fn) {
       cause: err,
       appleResult: err?.appleResult,
       purchaseRequired: Boolean(err?.purchaseRequired),
+      purchaseState: err?.purchaseState || '',
     })
   }
 }

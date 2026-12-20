@@ -36,11 +36,13 @@ test('purchase-required and Apple failures keep their flags', async () => {
     runStage('authorize', async () => {
       const err = new Error('需要购买')
       err.purchaseRequired = true
+      err.purchaseState = 'not-purchased'
       err.appleResult = apple
       throw err
     }),
     (err) => {
       assert.equal(err.purchaseRequired, true)
+      assert.equal(err.purchaseState, 'not-purchased')
       assert.equal(err.appleResult, apple)
       return true
     },

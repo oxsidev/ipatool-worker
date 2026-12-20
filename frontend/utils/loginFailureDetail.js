@@ -1,0 +1,100 @@
+import { classifyAppleLoginFailure } from './appleLoginRetry.js'
+
+// Outer copy for login failures. Retry policy stays in appleLoginRetry.js;
+// this only names the failure and the next manual step.
+
+const COPY = {
+  expired: {
+    title: '登录已过期',
+    message: '该 Apple 账号的登录状态已过期',
+    nextStep: '请到设置重新验证该账号，完成前不要重复购买',
+  },
+  locked: {
+    title: '账号已锁定',
+    message: 'Apple 账号已锁定或停用',
+    nextStep: '请先通过 Apple 恢复账号，恢复前不要继续登录',
+  },
+  mfa: {
+    title: '需要验证码',
+    message: '该账号需要 6 位验证码才能继续',
+    nextStep: '请到设置重新登录，并填入受信任设备上的验证码',
+  },
+  region: {
+    title: '区域不符',
+    message: '当前账号区域与应用所在商店不一致',
+    nextStep: '请切换到对应区域的账号，不会自动查询其他地区',
+  },
+  credentials: {
+    title: '账号或密码不正确',
+    message: 'Apple ID 或密码未能通过验证',
+    nextStep: '请核对账号和密码后手动重试',
+  },
+  'proxy-session': {
+    title: '站点会话已失效',
+    message: '当前站点登录已失效',
+    nextStep: '请重新登录站点后再试',
+  },
+  'rate-limit': {
+    title: '登录请求过多',
+    message: 'Apple 暂时限制了登录',
+    nextStep: '请等待限流解除后再手动重试',
+  },
+  temporary: {
+    title: '登录暂时失败',
+    message: 'Apple 登录暂时不可用',
+    nextStep: '请检查网络后手动重试',
+  },
+  unknown: {
+    title: '登录失败',
+    message: '未能确认具体原因',
+    nextStep: '请核对账号状态后手动重试',
+  },
+}
+
+function collectText(input) {
+  if (input == null) return ''
+  if (typeof input === 'string') return input
+  const dialog = input.dialog && typeof input.dialog === 'object' ? input.dialog.message : ''
+  return [input.failureType, input.customerMessage, input.message, dialog, input.code]
+    .filter((part) => part != null && String(part).trim())
+    .join(' ')
+}
+
+function isRegionMismatch(text) {
+  return /storefront|not in this store|not valid for use in the|account not in this store|区域不符|地区不一致|商店不一致/i.test(text)
+}
+
+function isExpired(text) {
+  return /2042|session expired|password token|登录已过期|登录失效|授权已失效|sign in to the itunes store|sign-in required|未登录或登录已过期/i.test(text)
+}
+
+export function describeLoginFailure(input = {}) {
+  const source = typeof input === 'string' ? { customerMessage: input } : (input || {})
+  const text = collectText(source)
+  if (source.sap || source.failureType === 'SapSigningError') {
+    return { kind: 'unknown', ...COPY.unknown }
+  }
+  const base = classifyAppleLoginFailure({
+    failureType: source.failureType,
+    customerMessage: text,
+    status: source.status,
+    network: source.network,
+    sap: source.sap,
+    proxy: source.proxy,
+  })
+  let kind = base
+  if (base !== 'locked' && base !== 'mfa') {
+    if (isRegionMismatch(text)) kind = 'region'
+    else if (isExpired(text)) kind = 'expired'
+    else if (source.purpose === 'purchase-status' && (source.status === 401 || source.code === 'auth') && base !== 'rate-limit') {
+      kind = 'expired'
+    }
+  }
+  const copy = COPY[kind] || COPY.unknown
+  return { kind, title: copy.title, message: copy.message, nextStep: copy.nextStep }
+}
+
+export function loginFailureText(input) {
+  const detail = describeLoginFailure(input)
+  return `${detail.title}：${detail.message}，${detail.nextStep}`
+}

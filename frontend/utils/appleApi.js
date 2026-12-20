@@ -9,6 +9,7 @@ import { buildPlist, parsePlist } from './plist.js'
 
 import { reliableRequest, RequestError, responseError } from './requestReliability.js'
 import { appleRetryFeedback } from './requestFeedback.js'
+import { identifyStoreRegion, regionFromHeaders } from './regionIdentity.js'
 
 async function appleRequest(operation, replaySafe) {
   const feedback = appleRetryFeedback()
@@ -24,17 +25,6 @@ async function appleRequest(operation, replaySafe) {
 }
 
 const USER_AGENT = 'Configurator/2.17 (Macintosh; OS X 15.2; 24C5089c) AppleWebKit/0620.1.16.11.6'
-
-const STOREFRONT_REGIONS = {
-  '143441': 'US',
-  '143465': 'CN',
-  '143462': 'JP',
-  '143444': 'GB',
-  '143443': 'DE',
-  '143442': 'FR',
-  '143455': 'CA',
-  '143460': 'AU',
-}
 
 function bytesToBase64(bytes) {
   let s = ''
@@ -151,40 +141,18 @@ function ensureGuidQuery(endpoint, guid) {
   return endpoint + (endpoint.includes('?') ? '&' : '?') + 'guid=' + guid
 }
 
-function normalizeRegionCandidate(raw) {
-  if (!raw) return null
-  const trimmed = String(raw).trim()
-  if (!trimmed) return null
-  const alpha = trimmed.replace(/[^a-zA-Z]/g, '').toUpperCase()
-  if (alpha.length >= 2 && alpha.length <= 3) return alpha
-  const digits = trimmed.match(/^\d+/)?.[0]
-  if (digits && STOREFRONT_REGIONS[digits]) return STOREFRONT_REGIONS[digits]
-  return null
-}
-
-function extractRegionFromHeaders(headers) {
-  const keys = ['x-set-apple-store-front', 'x-apple-store-front', 'x-apple-storefront']
-  for (const k of keys) {
-    const v = headers[k] || headers[k.toLowerCase()]
-    if (v) {
-      const r = normalizeRegionCandidate(v)
-      if (r) return r
-    }
-  }
-  return null
-}
-
 export class Store {
   constructor() {
     this.guid = generateGuid()
   }
 
-  async _resolveAuthEndpoint() {
+  async _resolveAuthEndpoint(signal) {
     const url = `https://init.itunes.apple.com/bag.xml?guid=${this.guid}`
     const r = await proxyFetch({
       url,
       method: 'GET',
       headers: { 'User-Agent': USER_AGENT, Accept: 'application/xml' },
+      signal,
     })
     if (r.status !== 200) throw new Error(`bag returned ${r.status}`)
     const parsed = parsePlist(utf8(r.body))
@@ -193,13 +161,13 @@ export class Store {
     return ep
   }
 
-  async authenticate(email, password, mfa) {
+  async authenticate(email, password, mfa, login) {
     const fallback = `https://auth.itunes.apple.com/auth/v1/native/fast?guid=${this.guid}`
     let endpoint
     try {
-      endpoint = await this._resolveAuthEndpoint()
+      endpoint = await this._resolveAuthEndpoint(login?.signal)
     } catch (e) {
-      signal?.throwIfAborted()
+      login?.signal?.throwIfAborted()
       if (e instanceof RequestError && ['rate_limit', 'timeout'].includes(e.code)) throw e
       if (e.status === 429) throw e
       console.warn('Apple endpoint discovery failed, using fallback')
@@ -236,13 +204,14 @@ export class Store {
         // separate step from the request so a signing failure is reported as
         // such instead of looking like bad credentials.
         sapSignature: true,
+        signal: login?.signal,
       }).catch((e) => {
         if (!e.sap) throw e
         return { _state: 'failure', failureType: 'SapSigningError', customerMessage: e.message }
       })
       if (r._state === 'failure') return r
 
-      const region = extractRegionFromHeaders(r.headers)
+      const region = regionFromHeaders(r.headers)
       if (region) inferredRegion = region
 
       // 302 redirect handling
@@ -302,9 +271,12 @@ export class Store {
       const display = [addr.firstName, addr.lastName].filter(Boolean).join(' ').trim()
       if (display) out.displayName = display
       if (ai.appleId) out.email = ai.appleId
-      const region = normalizeRegionCandidate(addr.countryCode || ai.countryCode || ai.storefront)
-      if (region) out.region = region
-      else if (inferredRegion) out.region = inferredRegion
+      const identified = identifyStoreRegion({
+        accountInfo: ai,
+        address: addr,
+        headerRegion: inferredRegion,
+      })
+      if (identified.region) out.region = identified.region
     } else {
       const message = lastResult.customerMessage
       out.customerMessage = typeof message === 'string' &&
@@ -316,6 +288,8 @@ export class Store {
     return out
   }
 
+  // buyProduct is not idempotent. POST stays replay-unsafe, so a failure is
+  // not sent again by the request layer.
   async ensureLicense(appIdentifier, appVerId, authInfo) {
     const url = `https://p25-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/buyProduct?guid=${this.guid}`
     const fields = {

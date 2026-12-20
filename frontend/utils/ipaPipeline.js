@@ -7,6 +7,7 @@
 
 import { Store } from './appleApi.js'
 import { withApple2042Recovery } from './appleSessionRecovery.js'
+import { classifyPurchaseStatus } from './purchaseStatus.js'
 import { uploadMultipart } from './r2Upload.js'
 import * as wakeLock from './wakeLock.js'
 import {
@@ -19,6 +20,25 @@ import {
 } from './pipelineStages.js'
 
 let wasmModule = null
+
+function isAlreadyLicensed(result) {
+  const failureType = result?.failureType
+  return result?._state === 'success' || failureType === '2034' || failureType === 2034
+}
+
+function licenseFailure(stage, license) {
+  const purchase = classifyPurchaseStatus(license)
+  const specific = purchase.detail && purchase.detail.kind !== 'unknown'
+  const appleMessage = String(license?.customerMessage || '').replace(/[。.!！]+$/, '')
+  const message = specific || purchase.state === 'not-purchased'
+    ? `${purchase.message}，${purchase.nextStep}`
+    : `${appleMessage || purchase.message}，${purchase.nextStep}`
+  return new PipelineError(stage, message, {
+    purchaseRequired: purchase.state === 'not-purchased',
+    purchaseState: purchase.state,
+    appleResult: license,
+  })
+}
 
 async function getWasm() {
   if (wasmModule) return wasmModule
@@ -245,7 +265,7 @@ export async function runPipeline({
     stage('apple-auth', 0.02, '尝试验证已保存的登录状态…')
     authInfo = { dsPersonId: savedAuth.dsPersonId, passwordToken: savedAuth.passwordToken }
     const probe = await ensureLicense()
-    if (probe._state === 'success' || probe.failureType === '2034') {
+    if (isAlreadyLicensed(probe)) {
       licenseDone = true
       stage('apple-auth', 0.05, '登录状态有效 ✓')
     } else {
@@ -263,13 +283,7 @@ export async function runPipeline({
   if (!licenseDone) {
     stage('apple-license', 0.05, '确认 license（buyProduct）…')
     const license = await ensureLicense()
-    if (license._state !== 'success' && license.failureType !== '2034') {
-      throw new PipelineError(
-        'authorize',
-        license.customerMessage || '该应用可能尚未购买，请先到 App Store 完成购买',
-        { purchaseRequired: true, appleResult: license },
-      )
-    }
+    if (!isAlreadyLicensed(license)) throw licenseFailure('authorize', license)
   }
 
   stage('apple-download', 0.1, '获取下载 URL（downloadProduct）…')
@@ -277,13 +291,7 @@ export async function runPipeline({
     () => store.downloadProduct(appIdentifier, appVerId, authInfo),
     recoverAuthorization,
   )
-  if (dl._state !== 'success') {
-    throw new PipelineError(
-      'download-url',
-      dl.customerMessage || `Apple 未返回下载地址（${dl.failureType || '未知原因'}）`,
-      { appleResult: dl },
-    )
-  }
+  if (dl._state !== 'success') throw licenseFailure('download-url', dl)
   const songList0 = dl.songList?.[0]
   if (!songList0) throw new PipelineError('download-url', 'Apple 返回的下载信息为空')
   const cdnUrl = songList0.URL || songList0.url
