@@ -76,27 +76,19 @@ export function useAppleAccountManager() {
   /**
    * Verify Apple ID + optional MFA, save credentials to IndexedDB.
    */
-  async function verifyAndAddAccount(email, password, mfa) {
+  async function verifyAndAddAccount(email, password, mfa, login) {
     verifying.value = true
     verifyError.value = ''
     verifyResult.value = null
 
     try {
       const store = new Store()
-      const result = await store.authenticate(email, password, mfa || '')
+      const result = await store.authenticate(email, password, mfa || '', login)
+      login?.signal?.throwIfAborted()
 
       if (result._state !== 'success') {
         const msg = result.customerMessage || ''
-        const ft = result.failureType || ''
-        if (
-          msg.includes('验证码') || msg.includes('verification') ||
-          msg.includes('two-factor') || msg.includes('two step') ||
-          ft === '-5000'
-        ) {
-          verifyError.value = '需要二次验证码，请输入 6 位验证码后重试'
-        } else {
-          verifyError.value = msg || `登录失败: ${ft || '未知错误'}`
-        }
+        verifyError.value = msg || 'Apple 登录失败，请核对账号信息后重试'
         verifyResult.value = result
         return null
       }
@@ -113,7 +105,7 @@ export function useAppleAccountManager() {
       verifyResult.value = result
       return result
     } catch (e) {
-      verifyError.value = e.message || '验证失败'
+      verifyError.value = login?.signal?.aborted ? '已取消 Apple 登录' : (e.message || '验证失败').replace(/[。.!！]+$/, '')
       return null
     } finally {
       verifying.value = false

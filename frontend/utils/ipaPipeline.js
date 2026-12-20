@@ -161,6 +161,7 @@ export async function runPipeline({
   onStage,
   savedAuth,
   onAuthUpdated,
+  login,
 }) {
   const stage = (s, p, m) => onStage && onStage({ stage: s, progress: p, message: m })
 
@@ -172,7 +173,8 @@ export async function runPipeline({
   let licenseDone = false
 
   async function authenticate(code) {
-    const auth = await store.authenticate(email, applePassword, code)
+    const auth = await store.authenticate(email, applePassword, code, login)
+    login?.signal?.throwIfAborted()
     if (auth._state !== 'success' || !auth.dsPersonId || !auth.passwordToken) {
       const err = new Error(auth.customerMessage || 'Apple 登录失败，请检查账号和登录状态')
       err.appleResult = auth

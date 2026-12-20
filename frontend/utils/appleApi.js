@@ -54,44 +54,56 @@ function base64ToBytes(b64) {
 
 // The Worker signs the exact body it forwards, so `sapSignature` is a request
 // to sign — never a signature computed here.
-async function proxyFetch({ url, method = 'GET', headers = {}, bodyBytes, sapSignature = false }) {
+async function proxyFetch({ url, method = 'GET', headers = {}, bodyBytes, sapSignature = false, signal: externalSignal }) {
   const replaySafe = method === 'GET' || method === 'HEAD'
-  return appleRequest(async (signal) => {
-    const resp = await fetch('/apple/proxy', {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        url,
-        method,
-        headers,
-        body: bodyBytes ? bytesToBase64(bodyBytes) : undefined,
-        sapSignature: sapSignature || undefined,
-      }),
-      signal,
-    })
-    if (!resp.ok) {
-      const detail = resp.status === 502 ? await resp.json().catch(() => null) : null
-      if (detail?.error === 'sap unavailable') {
-        const err = new RequestError('upstream', 502)
-        err.message = sapHint(detail)
-        err.sap = true
+  try {
+    return await appleRequest(async (signal) => {
+      const resp = await fetch('/apple/proxy', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url,
+          method,
+          headers,
+          body: bodyBytes ? bytesToBase64(bodyBytes) : undefined,
+          sapSignature: sapSignature || undefined,
+        }),
+        signal: externalSignal ? AbortSignal.any([signal, externalSignal]) : signal,
+      }).catch((error) => {
+        if (error instanceof TypeError) error.network = true
+        throw error
+      })
+      if (!resp.ok) {
+        const detail = await resp.json().catch(() => null)
+        if (detail?.error === 'sap unavailable') {
+          const err = new RequestError('upstream', 502)
+          err.message = 'Apple 登录签名失败（' + (detail.step || 'sign') + '）：' + sapHint(detail)
+          err.sap = detail
+          err.proxy = true
+          throw err
+        }
+        const err = responseError(resp, detail?.code)
+        err.proxy = true
+        err.retryAfter ??= resp.headers.get('Retry-After')
         throw err
       }
-      throw responseError(resp, detail?.code)
-    }
-    const json = await resp.json()
-    const result = {
-      status: json.status,
-      headers: json.headers || {},
-      finalUrl: json.finalUrl,
-    }
-    if (replaySafe && result.status === 429) throw upstreamError(result)
-    return {
-      ...result,
-      body: json.body ? base64ToBytes(json.body) : new Uint8Array(),
-    }
-  }, replaySafe)
+      const json = await resp.json()
+      const result = {
+        status: json.status,
+        headers: json.headers || {},
+        finalUrl: json.finalUrl,
+      }
+      if (replaySafe && result.status === 429) throw upstreamError(result)
+      return {
+        ...result,
+        body: json.body ? base64ToBytes(json.body) : new Uint8Array(),
+      }
+    }, replaySafe)
+  } catch (e) {
+    if (e instanceof RequestError && (e.code === 'network' || e.code === 'timeout')) e.network = true
+    throw e
+  }
 }
 
 function upstreamError({ status, headers }) {
@@ -174,7 +186,9 @@ export class Store {
     try {
       endpoint = await this._resolveAuthEndpoint()
     } catch (e) {
+      signal?.throwIfAborted()
       if (e instanceof RequestError && ['rate_limit', 'timeout'].includes(e.code)) throw e
+      if (e.status === 429) throw e
       console.warn('Apple endpoint discovery failed, using fallback')
       endpoint = fallback
     }
