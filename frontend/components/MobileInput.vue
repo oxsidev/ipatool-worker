@@ -12,17 +12,22 @@
       }
     ]"
   >
-    <label
+    <div
       v-if="label"
-      class="mobile-input__label"
-      :for="inputId"
+      class="mobile-input__label-row"
     >
-      {{ label }}
-      <span
-        v-if="required"
-        class="mobile-input__required"
-      >*</span>
-    </label>
+      <label
+        class="mobile-input__label"
+        :for="inputId"
+      >
+        {{ label }}
+        <span
+          v-if="required"
+          class="mobile-input__required"
+        >*</span>
+      </label>
+      <slot name="label-info" />
+    </div>
 
     <div class="mobile-input__wrapper">
       <span
@@ -247,6 +252,12 @@ defineExpose({
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.mobile-input__label-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
 }
 
 .mobile-input__label {

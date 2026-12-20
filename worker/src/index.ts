@@ -1,3 +1,4 @@
+import { handleWebDav } from './webdav'
 import { handleLogin, handleLogout, handleWhoami, requireSession } from './auth'
 import { handleWisp } from './wisp'
 import { handleAppleProxy } from './apple'
@@ -108,6 +109,12 @@ async function route(
   if (path === '/auth/login') return handleLogin(request, env)
   if (path === '/auth/logout') return handleLogout(request, env)
   if (path === '/auth/whoami') return handleWhoami(request, env)
+
+  if (path === '/api/webdav') {
+    const session = await requireSession(env, request)
+    if (session instanceof Response) return session
+    return handleWebDav(request)
+  }
 
   // Versions lookup (requires session)
   if (path === '/api/versions') {

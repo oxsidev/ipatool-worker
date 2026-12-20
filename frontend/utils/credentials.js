@@ -219,9 +219,10 @@ export async function saveAppleAccount({ email, password, dsPersonId, passwordTo
   const { iv, ct } = await encryptBytes(key, new TextEncoder().encode(data))
   const db = await openDb()
   return new Promise((resolve, reject) => {
-    const req = txStore(db, STORE_APPLE, 'readwrite').put({ email, iv, ct })
-    req.onsuccess = () => resolve()
-    req.onerror = () => reject(req.error)
+    const transaction = db.transaction(STORE_APPLE, 'readwrite')
+    transaction.objectStore(STORE_APPLE).put({ email, iv, ct })
+    transaction.oncomplete = () => resolve()
+    transaction.onabort = () => reject(transaction.error)
   })
 }
 

@@ -157,6 +157,16 @@
         </div>
 
         <p class="section-label">
+          WebDAV 账号备份
+        </p>
+        <div class="settings-card">
+          <AccountBackup
+            :ready="encryptionReady"
+            @restored="refreshRestoredAccounts"
+          />
+        </div>
+
+        <p class="section-label">
           外观
         </p>
         <div class="settings-card">
@@ -242,6 +252,7 @@
 import { onMounted, reactive, ref } from 'vue'
 import { useAppStore } from '@/stores/app'
 import { useAppleAccountManager } from '../composables/useAppleAccountManager.js'
+import AccountBackup from './AccountBackup.vue'
 import MobileInput from './MobileInput.vue'
 import MobileButton from './MobileButton.vue'
 import {
@@ -278,6 +289,11 @@ async function refreshAccounts() {
   } catch {
     appleEmails.value = []
   }
+}
+
+async function refreshRestoredAccounts() {
+  await accountManager.refreshAccounts()
+  await refreshAccounts()
 }
 
 async function refreshState() {
