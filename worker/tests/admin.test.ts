@@ -154,7 +154,7 @@ it('keeps listing when one asset record is corrupt and withholds links for unfin
   expect(ids).toEqual([goodId, pendingId])
   expect(data.assets.find(asset => asset.assetId === goodId)!.linkSegment).toMatch(/^/)
   expect(data.assets.find(asset => asset.assetId === pendingId)!.linkSegment).toBeNull()
-  expect(warn).toHaveBeenCalledWith('asset metadata unreadable:', 'asset:corrupt')
+  expect(warn).toHaveBeenCalledWith('Unreadable asset records:', 1)
   warn.mockRestore()
 })
 
@@ -199,4 +199,19 @@ describe('administrator session and export regressions', () => {
     const fresh = await authenticate()
     expect((await request('/auth/whoami', { headers: fresh })).status).toBe(200)
   })
+})
+
+it('limits archive requests to one page and resumes with the opaque cursor', async () => {
+  const { request, authenticate, values, kv } = fixture()
+  values.set('asset:one', JSON.stringify({ r2Key: 'one.ipa', size: 15 }))
+  kv.list.mockResolvedValueOnce({
+    keys: [], list_complete: false, ...{ cursor: 'next+page=' },
+  })
+  const headers = await authenticate()
+  const first = await request('/r2/list', { headers })
+  expect(await first.json()).toMatchObject({ assets: [], nextCursor: 'next+page=' })
+  expect(kv.list).toHaveBeenLastCalledWith({ prefix: 'asset:', limit: 100, cursor: undefined })
+  const second = await request('/r2/list?cursor=next%2Bpage%3D', { headers })
+  expect(await second.json()).toMatchObject({ assets: [{ assetId: 'one' }], nextCursor: null })
+  expect(kv.list).toHaveBeenLastCalledWith({ prefix: 'asset:', limit: 100, cursor: 'next+page=' })
 })

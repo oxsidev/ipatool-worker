@@ -462,13 +462,12 @@ export async function handleUploadAbort(req: Request, env: Env): Promise<Respons
       new StageError('invalid-key', 'R2 对象键与上传会话不匹配', { status: 400 })
     )
   }
-  if (!parseUploadKey(body.key)) {
+  const parsed = parseUploadKey(body.key)
+  if (!parsed) {
     return stageErrorResponse(new StageError('invalid-key', 'R2 对象键无效', { status: 400 }))
   }
-  // A ready record means the object is a finished IPA that `asset:` already
-  // points at. A late abort (the browser's own retry after a failed complete)
-  // must not delete it out from under the archive list.
-  if (record?.stage === 'ready') {
+  // Asset metadata is written before the upload record is marked ready.
+  if (record?.stage === 'ready' || await env.KV.get(`asset:${parsed.assetId}`)) {
     return stageErrorResponse(
       new StageError('upload-already-ready', '上传已完成，无法中止', { status: 409, stage: 'ready' })
     )
@@ -489,46 +488,41 @@ export async function handleUploadAbort(req: Request, env: Env): Promise<Respons
   return jsonResponse({ ok: true, stage: 'aborted' })
 }
 
-export async function handleListAssets(_req: Request, env: Env): Promise<Response> {
+export async function handleListAssets(req: Request, env: Env): Promise<Response> {
+  const cursor = new URL(req.url).searchParams.get('cursor') || undefined
+  const page = await env.KV.list({ prefix: 'asset:', cursor, limit: 100 })
   const assets: Array<AssetMetadata & { assetId: string; linkSegment: string | null }> = []
   const now = Date.now()
-  let cursor: string | undefined = undefined
-  do {
-    const list: KVNamespaceListResult<unknown, string> = await env.KV.list({
-      prefix: 'asset:',
-      cursor,
-    })
-    // One KV read per asset is unavoidable (the index carries names only), but
-    // they are independent, so read a page concurrently instead of awaiting them
-    // one by one: 100 assets used to be 100 sequential round trips.
-    const rows = await Promise.all(list.keys.map(async (k) => {
-      const id = k.name.slice('asset:'.length)
-      const raw = await env.KV.get(k.name)
+  let unreadable = 0
+  // Leave room for other connections while reading a page of metadata.
+  for (let offset = 0; offset < page.keys.length; offset += 5) {
+    const rows = await Promise.all(page.keys.slice(offset, offset + 5).map(async ({ name }) => {
+      const raw = await env.KV.get(name)
       if (!raw) return null
+      let metadata: AssetMetadata | null
       try {
-        const m = JSON.parse(raw) as AssetMetadata | null
-        if (!m?.r2Key) return null
-        return { ...m, assetId: id }
-      } catch (err) {
-        // A record we cannot parse is still a record: report it instead of
-        // dropping it silently, so the list and the delete path agree.
-        console.warn('asset metadata unreadable:', k.name)
+        metadata = JSON.parse(raw) as AssetMetadata | null
+      } catch {
+        unreadable++
         return null
       }
+      if (!metadata?.r2Key) return null
+      const assetId = name.slice('asset:'.length)
+      const linkSegment = metadata.failed || (metadata.status && metadata.status !== 'ready')
+        ? null
+        : await buildLinkSegment(env, assetId, now)
+      return { ...metadata, assetId, linkSegment }
     }))
-    const ready = rows.filter((row): row is AssetMetadata & { assetId: string } => row !== null)
-    const segments = await Promise.all(ready.map(row =>
-      row.failed || (row.status && row.status !== 'ready')
-        ? Promise.resolve(null)
-        : buildLinkSegment(env, row.assetId, now)))
-    ready.forEach((row, index) => assets.push({ ...row, linkSegment: segments[index]! }))
-    cursor = list.list_complete ? undefined : list.cursor
-  } while (cursor)
-
+    for (const row of rows) if (row) assets.push(row)
+  }
+  if (unreadable) console.warn('Unreadable asset records:', unreadable)
   assets.sort((a, b) => b.uploadedAt - a.uploadedAt)
-
-  const storage = storageUsageFromAssets(assets)
-  return jsonResponse({ assets, storage, retentionDays: await retentionDays(env) })
+  return jsonResponse({
+    assets,
+    storage: storageUsageFromAssets(assets),
+    ...(cursor ? {} : { retentionDays: await retentionDays(env) }),
+    nextCursor: page.list_complete ? null : page.cursor,
+  })
 }
 
 const TOTAL_BYTES = 10 * 1024 * 1024 * 1024 // 10 GB free tier

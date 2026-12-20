@@ -402,6 +402,22 @@ describe('upload flow', () => {
 })
 
 describe('sweepIncompleteUploads', () => {
+  it('saves the next cursor even when the first upload page is empty', async () => {
+    const { env, kv } = makeEnv()
+    const list = vi.fn()
+      .mockResolvedValueOnce({ keys: [], list_complete: false, cursor: 'next' })
+      .mockResolvedValueOnce({ keys: [], list_complete: true })
+    env.KV.list = list
+    await sweepIncompleteUploads(env)
+    expect(kv.get('cleanup:upload-cursor')).toBe('next')
+    await sweepIncompleteUploads(env)
+    expect(list.mock.calls).toEqual([
+      [{ prefix: 'upload:', limit: 100, cursor: undefined }],
+      [{ prefix: 'upload:', limit: 100, cursor: 'next' }],
+    ])
+    expect(kv.has('cleanup:upload-cursor')).toBe(false)
+  })
+
   it('aborts and marks uploads that went quiet past their TTL', async () => {
     const { env, kv, aborted } = makeEnv()
     const stale = {
@@ -592,5 +608,11 @@ describe('late abort after a completed upload', () => {
     expect(resp.status).toBe(200)
     expect(r2Keys.has(body.key)).toBe(true)
     expect(kv.has(`asset:${body.assetId}`)).toBe(true)
+    const late = await handleUploadAbort(new Request('https://w/r2/upload-abort', {
+      method: 'POST',
+      body: JSON.stringify({ uploadId: body.uploadId, key: body.key }),
+    }), env)
+    expect(late.status).toBe(409)
+    expect(r2Keys.has(body.key)).toBe(true)
   })
 })

@@ -127,6 +127,8 @@ export function startHeartbeat({
   let visible = null
   let inflight = false
   let stopped = false
+  let failures = 0
+  let nextProbeAt = 0
 
   // Resolves true when this call performed a beat, false when one was already
   // in flight, so callers can await progress without overlapping probes.
@@ -139,13 +141,19 @@ export function startHeartbeat({
         inflight = false
         if (stopped) return true
         if (ok) {
+          failures = 0
+          nextProbeAt = 0
           if (visible === true) return true
           visible = true
           since = now()
           onVisibleChange({ at: since })
-        } else if (visible !== false) {
-          visible = false
-          onHiddenChange()
+        } else {
+          failures = Math.min(failures + 1, 3)
+          nextProbeAt = now() + intervalMs * 2 ** failures
+          if (visible !== false) {
+            visible = false
+            onHiddenChange()
+          }
         }
         return true
       })
@@ -160,7 +168,9 @@ export function startHeartbeat({
   const running = () => !documentRef || documentRef.visibilityState === 'visible'
 
   const startTimer = () => {
-    if (timer === null && !stopped) timer = schedule(() => { beat() }, intervalMs)
+    if (timer === null && !stopped) timer = schedule(() => {
+      if (now() >= nextProbeAt) beat()
+    }, intervalMs)
   }
   const stopTimer = () => {
     if (timer === null) return

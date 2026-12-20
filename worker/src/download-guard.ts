@@ -387,40 +387,40 @@ export interface SweepResult {
  */
 export async function sweepIncompleteUploads(env: Env, now: number = Date.now()): Promise<SweepResult> {
   const result: SweepResult = { scanned: 0, aborted: 0, failed: 0 }
-  let cursor: string | undefined
-  do {
-    const list = await env.KV.list({ prefix: 'upload:', cursor })
-    for (const k of list.keys) {
-      result.scanned++
-      const raw = await env.KV.get(k.name)
-      if (!raw) continue
-      let record: UploadRecord
-      try {
-        record = JSON.parse(raw) as UploadRecord
-      } catch {
-        await env.KV.delete(k.name)
-        continue
-      }
-      if (record.stage === 'ready') continue
-      const age = now - (record.updatedAt || record.createdAt)
-      if (age < (record.ttlSeconds || 0) * 1000) continue
-      try {
-        const mp = env.R2.resumeMultipartUpload(record.key, record.uploadId)
-        await mp.abort()
-      } catch (err) {
-        console.warn('sweep: abort failed (may be gone):', err)
-      }
-      await env.KV.put(
-        uploadFailKey(record.assetId),
-        JSON.stringify(
-          failureRecord(record, 'expired', '上传超时未完成，已中止并清理', now)
-        ),
-        { expirationTtl: 3600 }
-      )
+  const cursorKey = 'cleanup:upload-cursor'
+  const cursor = (await env.KV.get(cursorKey)) || undefined
+  const list = await env.KV.list({ prefix: 'upload:', cursor, limit: 100 })
+  for (const k of list.keys) {
+    result.scanned++
+    const raw = await env.KV.get(k.name)
+    if (!raw) continue
+    let record: UploadRecord
+    try {
+      record = JSON.parse(raw) as UploadRecord
+    } catch {
       await env.KV.delete(k.name)
-      result.aborted++
+      continue
     }
-    cursor = list.list_complete ? undefined : list.cursor
-  } while (cursor)
+    if (!record || record.stage === 'ready') continue
+    const age = now - (record.updatedAt || record.createdAt)
+    if (age < (record.ttlSeconds || 0) * 1000) continue
+    try {
+      const mp = env.R2.resumeMultipartUpload(record.key, record.uploadId)
+      await mp.abort()
+    } catch (err) {
+      console.warn('sweep: abort failed (may be gone):', err)
+    }
+    await env.KV.put(
+      uploadFailKey(record.assetId),
+      JSON.stringify(
+        failureRecord(record, 'expired', '上传超时未完成，已中止并清理', now)
+      ),
+      { expirationTtl: 3600 }
+    )
+    await env.KV.delete(k.name)
+    result.aborted++
+  }
+  if (!list.list_complete) await env.KV.put(cursorKey, list.cursor)
+  else if (cursor) await env.KV.delete(cursorKey)
   return result
 }

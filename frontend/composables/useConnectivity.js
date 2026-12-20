@@ -118,7 +118,7 @@ function onBrowserOffline() {
 
 function onHeartbeatVisible({ at }) {
   browserOnline.value = true
-  if (suspect) return
+  suspect = false
   confirmedAt.value = at
   observe()
 }
@@ -128,16 +128,11 @@ function onHeartbeatHidden() {
   observe()
 }
 
-function onVisibilityChange() {
-  if (document.visibilityState === 'visible') verify()
-}
-
 function attach() {
   if (listenersAttached || typeof window === 'undefined') return
   listenersAttached = true
   window.addEventListener('online', onBrowserOnline)
   window.addEventListener('offline', onBrowserOffline)
-  window.addEventListener('visibilitychange', onVisibilityChange)
   const controller = startHeartbeat({
     onVisibleChange: onHeartbeatVisible,
     onHiddenChange: onHeartbeatHidden,
@@ -145,6 +140,7 @@ function attach() {
   stopHeartbeat = () => controller.stop()
   // A bfcache restore must not leave a second interval behind.
   window.addEventListener('pagehide', detach)
+  window.addEventListener('pageshow', attach)
 }
 
 function detach() {
@@ -152,7 +148,6 @@ function detach() {
   listenersAttached = false
   window.removeEventListener('online', onBrowserOnline)
   window.removeEventListener('offline', onBrowserOffline)
-  window.removeEventListener('visibilitychange', onVisibilityChange)
   window.removeEventListener('pagehide', detach)
   stopHeartbeat?.()
   stopHeartbeat = null

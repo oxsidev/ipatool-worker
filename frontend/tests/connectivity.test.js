@@ -171,3 +171,34 @@ test('the heartbeat pauses while the tab is hidden and stops for good on demand'
   // Calling stop twice used to recurse into itself.
   assert.doesNotThrow(() => controller.stop())
 })
+
+test('scheduled heartbeat backs off after an outage and resets on recovery', async () => {
+  let time = 0
+  let calls = 0
+  let tick
+  let reachable = false
+  const heartbeat = startHeartbeat({
+    now: () => time,
+    request: async () => {
+      calls++
+      if (!reachable) throw new Error('offline')
+    },
+    schedule: fn => { tick = fn; return 1 },
+    unschedule: () => {},
+  })
+  const settle = () => new Promise(resolve => setImmediate(resolve))
+  await settle()
+  time = 10_000
+  tick()
+  assert.equal(calls, 1)
+  time = 20_000
+  reachable = true
+  tick()
+  await settle()
+  assert.equal(calls, 2)
+  time = 30_000
+  tick()
+  await settle()
+  assert.equal(calls, 3)
+  heartbeat.stop()
+})

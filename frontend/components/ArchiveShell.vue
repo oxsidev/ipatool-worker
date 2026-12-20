@@ -271,15 +271,33 @@ async function load() {
   loading.value = true
   loadError.value = ''
   try {
-    const { response, data } = await apiFetch('/r2/list', { method: 'GET' })
-    // Keep the status visible: "an empty archive" and "the Worker answered 502
-    // through the service worker" must not look the same to the user.
-    if (!response.ok) throw new Error(`HTTP ${response.status}`)
-    if (!Array.isArray(data?.assets)) throw new Error(data?.error || '响应格式异常')
-    assets.value = data.assets
-    days.value = data.retentionDays ?? null
-    policyInput.value = days.value ?? ''
-    storage.value = data.storage || null
+    const rows = new Map()
+    const seenCursors = new Set()
+    let cursor = null
+    let retention = null
+    let totalBytes = null
+    do {
+      const path = cursor ? `/r2/list?cursor=${encodeURIComponent(cursor)}` : '/r2/list'
+      const { response, data } = await apiFetch(path, { method: 'GET' })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      if (!Array.isArray(data?.assets)) throw new Error(data?.error || '响应格式异常')
+      if (!cursor) {
+        retention = data.retentionDays ?? null
+        totalBytes = data.storage?.totalBytes ?? null
+      }
+      for (const asset of data.assets) rows.set(asset.assetId, asset)
+      cursor = data.nextCursor
+      if (cursor && seenCursors.has(cursor)) throw new Error('分页响应异常')
+      seenCursors.add(cursor)
+    } while (cursor)
+    assets.value = [...rows.values()].sort((a, b) => b.uploadedAt - a.uploadedAt)
+    days.value = retention
+    policyInput.value = retention ?? ''
+    storage.value = totalBytes === null ? null : {
+      totalBytes,
+      usedBytes: assets.value.reduce((sum, asset) => sum + (Number.isFinite(asset.size) ? asset.size : 0), 0),
+      assetCount: assets.value.length,
+    }
     const ids = new Set(assets.value.map(asset => asset.assetId))
     selectedIds.value = selectedIds.value.filter(id => ids.has(id))
   } catch (error) {

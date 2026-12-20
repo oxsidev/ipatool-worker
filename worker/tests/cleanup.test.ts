@@ -138,19 +138,16 @@ describe('bounded cleanup scan', () => {
    * position, and a run must not re-derive its position from a shrinking list.
    */
   class PagedKV extends FakeKV {
-    pageSize = 3
     deletes: string[] = []
     /**
      * A real namespace cursor names the last key returned, so paging is immune
      * to keys being deleted behind it. An index-based fake would make the test
      * fail on the harness, not on the Worker.
      */
-    async list({ prefix, cursor }: { prefix?: string; cursor?: string }) {
-      const all = Array.from(this.store.keys()).filter(k => !prefix || k.startsWith(prefix)).sort()
-      const start = cursor ? all.findIndex(k => k > cursor) : 0
-      if (start < 0) return { keys: [], list_complete: true, cursor: '' }
-      const slice = all.slice(start, start + this.pageSize)
-      const done = start + this.pageSize >= all.length
+    async list({ prefix, cursor, limit = 100 }: { prefix?: string; cursor?: string; limit?: number }) {
+      const all = Array.from(this.store.keys()).filter(k => (!prefix || k.startsWith(prefix)) && (!cursor || k > cursor)).sort()
+      const slice = all.slice(0, limit)
+      const done = slice.length === all.length
       return {
         keys: slice.map(name => ({ name, expiration: undefined })),
         list_complete: done,
@@ -177,16 +174,15 @@ describe('bounded cleanup scan', () => {
 
   it('stops at the key budget and resumes from the saved mark next run', async () => {
     const { env, kv, r2 } = setup(9)
-    // Budget of 4 keys: the first run deletes 4 and remembers the first key it
-    // did NOT examine, so the next run cannot skip it.
+    // Budget of 4 keys: the first run deletes 4 and remembers the last key it examined.
     expect(await runScheduledCleanup(env, now, 4)).toBe(4)
-    expect(kv.store.get('cleanup:asset-resume')).toBe('asset:id4')
+    expect(kv.store.get('cleanup:asset-cursor')).toBe('asset:id3')
     // Continuing from a name, not from a position: the records skipped by the
     // budget are still deleted even though the first run removed earlier keys.
     expect(await runScheduledCleanup(env, now, 4)).toBe(4)
     expect(await runScheduledCleanup(env, now, 4)).toBe(1)
     // A finished scan clears the mark so the next run starts over.
-    expect(kv.store.has('cleanup:asset-resume')).toBe(false)
+    expect(kv.store.has('cleanup:asset-cursor')).toBe(false)
     expect(r2.store.size).toBe(0)
     expect(kv.store.size).toBe(0)
   })
@@ -205,14 +201,13 @@ describe('bounded cleanup scan', () => {
 
   it('clears the resume mark once the whole namespace was examined', async () => {
     const { env, kv } = setup(5, { keep: true })
-    // A budget smaller than the namespace leaves a mark pointing at the record
-    // this run did not reach, so nothing is ever silently skipped.
+    // A budget smaller than the namespace leaves a cursor at the page boundary.
     expect(await runScheduledCleanup(env, now, 4)).toBe(0)
-    expect(kv.store.get('cleanup:asset-resume')).toBe('asset:id4')
+    expect(kv.store.get('cleanup:asset-cursor')).toBe('asset:id3')
     // The run that reaches the end of the namespace clears it, so the next pass
     // starts from the top instead of resuming at a name that may be gone.
     expect(await runScheduledCleanup(env, now, 4)).toBe(0)
-    expect(kv.store.has('cleanup:asset-resume')).toBe(false)
+    expect(kv.store.has('cleanup:asset-cursor')).toBe(false)
     expect(kv.store.size).toBe(5)
   })
 })
