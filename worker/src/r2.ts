@@ -12,7 +12,7 @@
 // swept by cleanup.ts rather than lingering as a truncated IPA.
 
 import type { Env, AssetMetadata } from './types'
-import { ensureCapacity } from './cleanup'
+import { expirationFor, retentionDays } from './retention'
 import {
   StageError,
   buildR2Key,
@@ -29,7 +29,7 @@ import {
   type PartRecord,
   type UploadRecord,
 } from './download-guard'
-import { generateAssetId } from './links'
+import { buildLinkSegment, generateAssetId } from './links'
 
 interface UploadInitBody {
   bundleId: string
@@ -310,7 +310,7 @@ export async function handleUploadPart(
 export async function handleUploadComplete(
   req: Request,
   env: Env,
-  ctx: ExecutionContext
+  _ctx: ExecutionContext
 ): Promise<Response> {
   let body: UploadCompleteBody
   try {
@@ -362,6 +362,7 @@ export async function handleUploadComplete(
     )
   }
 
+  const days = await retentionDays(env)
   record.stage = 'completing'
   await saveUploadRecord(env, record)
 
@@ -406,6 +407,8 @@ export async function handleUploadComplete(
     )
   }
 
+  const uploadedAt = Date.now()
+  const expiresAt = expirationFor(days, uploadedAt)
   const metadata: AssetMetadata = {
     bundleId: record.bundleId,
     version: record.version,
@@ -413,7 +416,9 @@ export async function handleUploadComplete(
     size: record.size,
     sha256: body.sha256,
     contentType: body.contentType || record.contentType || 'application/octet-stream',
-    uploadedAt: Date.now(),
+    uploadedAt,
+    keep: expiresAt === null,
+    expiresAt,
     r2Key: key,
     email: body.email || record.email,
     status: 'ready',
@@ -423,11 +428,15 @@ export async function handleUploadComplete(
   record.stage = 'ready'
   await saveUploadRecord(env, record)
 
-  // Capacity-driven cleanup: a fresh upload may push storage past the 70%
-  // threshold; run cleanup in the background so the client doesn't wait.
-  ctx.waitUntil(ensureCapacity(env).catch((err) => console.warn('ensureCapacity failed:', err)))
-
-  return jsonResponse({ ok: true, assetId, size: record.size, stage: 'ready' })
+  const linkSegment = await buildLinkSegment(env, assetId, Date.now())
+  return jsonResponse({
+    ok: true,
+    assetId,
+    linkSegment,
+    segment: linkSegment,
+    size: record.size,
+    stage: 'ready',
+  })
 }
 
 export async function handleUploadAbort(req: Request, env: Env): Promise<Response> {
@@ -466,7 +475,8 @@ export async function handleUploadAbort(req: Request, env: Env): Promise<Respons
 }
 
 export async function handleListAssets(_req: Request, env: Env): Promise<Response> {
-  const assets: Array<AssetMetadata & { assetId: string }> = []
+  const assets: Array<AssetMetadata & { assetId: string; linkSegment: string | null }> = []
+  const now = Date.now()
   let cursor: string | undefined = undefined
   do {
     const list: KVNamespaceListResult<unknown, string> = await env.KV.list({
@@ -478,8 +488,12 @@ export async function handleListAssets(_req: Request, env: Env): Promise<Respons
       const raw = await env.KV.get(k.name)
       if (!raw) continue
       try {
-        const m = JSON.parse(raw) as AssetMetadata
-        assets.push({ ...m, assetId: id })
+        const m = JSON.parse(raw) as AssetMetadata | null
+        if (!m?.r2Key) continue
+        const linkSegment = m.failed || (m.status && m.status !== 'ready')
+          ? null
+          : await buildLinkSegment(env, id, now)
+        assets.push({ ...m, assetId: id, linkSegment })
       } catch {}
     }
     cursor = list.list_complete ? undefined : list.cursor
@@ -487,13 +501,11 @@ export async function handleListAssets(_req: Request, env: Env): Promise<Respons
 
   assets.sort((a, b) => b.uploadedAt - a.uploadedAt)
 
-  const storage = await getStorageUsage(env, assets.length)
-  return jsonResponse({ assets, storage })
+  const storage = storageUsageFromAssets(assets)
+  return jsonResponse({ assets, storage, retentionDays: await retentionDays(env) })
 }
 
 const TOTAL_BYTES = 10 * 1024 * 1024 * 1024 // 10 GB free tier
-const STORAGE_CACHE_KEY = 'storage:usage'
-const STORAGE_CACHE_TTL = 300 // 5 minutes
 
 interface StorageUsage {
   usedBytes: number
@@ -501,43 +513,12 @@ interface StorageUsage {
   assetCount: number
 }
 
-async function getStorageUsage(env: Env, assetCount: number): Promise<StorageUsage> {
-  // Try KV cache first
-  const cached = await env.KV.get(STORAGE_CACHE_KEY)
-  if (cached) {
-    try {
-      const parsed = JSON.parse(cached) as StorageUsage
-      // Update assetCount from fresh list data
-      parsed.assetCount = assetCount
-      return parsed
-    } catch {
-      // Corrupt cache, recompute
-    }
-  }
-
-  // Iterate all R2 objects and sum sizes
+// Sum the sizes already read from asset metadata instead of listing R2 and
+// writing a KV cache entry on every /r2/list call.
+function storageUsageFromAssets(assets: Array<{ size?: number }>): StorageUsage {
   let usedBytes = 0
-  let r2ObjectCount = 0
-  let cursor: string | undefined = undefined
-  do {
-    const listed = await env.R2.list({ cursor })
-    for (const obj of listed.objects) {
-      usedBytes += obj.size
-      r2ObjectCount++
-    }
-    cursor = listed.truncated ? listed.cursor : undefined
-  } while (cursor)
-
-  const usage: StorageUsage = {
-    usedBytes,
-    totalBytes: TOTAL_BYTES,
-    assetCount,
-  }
-
-  // Cache in KV with 5-minute TTL
-  await env.KV.put(STORAGE_CACHE_KEY, JSON.stringify(usage), { expirationTtl: STORAGE_CACHE_TTL })
-
-  return usage
+  for (const a of assets) if (Number.isFinite(a.size)) usedBytes += a.size as number
+  return { usedBytes, totalBytes: TOTAL_BYTES, assetCount: assets.length }
 }
 
 interface BatchDeleteBody {
@@ -552,8 +533,12 @@ export async function handleBatchDelete(req: Request, env: Env): Promise<Respons
     return jsonResponse({ error: 'invalid json' }, { status: 400 })
   }
 
-  const { assetIds } = body
-  if (!Array.isArray(assetIds) || assetIds.length === 0) {
+  const assetIds = body?.assetIds
+  if (req.headers.get('x-confirm-delete') !== 'true') {
+    return jsonResponse({ error: '请确认永久删除 IPA' }, { status: 400 })
+  }
+  if (!Array.isArray(assetIds) || assetIds.length === 0 ||
+    assetIds.some(id => typeof id !== 'string' || !id)) {
     return jsonResponse({ error: 'assetIds must be a non-empty array' }, { status: 400 })
   }
   if (assetIds.length > 50) {
@@ -563,31 +548,14 @@ export async function handleBatchDelete(req: Request, env: Env): Promise<Respons
   const errors: Array<{ assetId: string; error: string }> = []
   let deleted = 0
 
-  for (const assetId of assetIds) {
+  for (const assetId of new Set(assetIds)) {
     try {
-      const raw = await env.KV.get(`asset:${assetId}`)
-      if (!raw) {
-        errors.push({ assetId, error: 'not found' })
-        continue
-      }
-      let metadata: AssetMetadata
-      try {
-        metadata = JSON.parse(raw) as AssetMetadata
-      } catch {
-        errors.push({ assetId, error: 'corrupt metadata' })
-        continue
-      }
-      try {
-        await env.R2.delete(metadata.r2Key)
-      } catch (err) {
-        console.warn('R2 delete failed for', assetId, err)
-        errors.push({ assetId, error: 'R2 delete failed' })
-        continue
-      }
-      await env.KV.delete(`asset:${assetId}`)
-      deleted++
+      const result = await deleteAsset(env, assetId)
+      if (result) errors.push({ assetId, error: result.error })
+      else deleted++
     } catch (err) {
-      errors.push({ assetId, error: (err as Error).message })
+      console.warn('Asset delete failed:', err)
+      errors.push({ assetId, error: 'delete failed' })
     }
   }
 
@@ -598,21 +566,58 @@ export async function handleBatchDelete(req: Request, env: Env): Promise<Respons
   })
 }
 
-export async function handleDeleteAsset(_req: Request, env: Env, assetId: string): Promise<Response> {
-  if (!assetId) return jsonResponse({ error: 'missing assetId' }, { status: 400 })
+async function deleteAsset(env: Env, assetId: string) {
   const raw = await env.KV.get(`asset:${assetId}`)
-  if (!raw) return jsonResponse({ error: 'not found' }, { status: 404 })
-  let metadata: AssetMetadata
+  if (!raw) return { error: 'not found', status: 404 }
+  let metadata: AssetMetadata | null
   try {
-    metadata = JSON.parse(raw) as AssetMetadata
+    metadata = JSON.parse(raw) as AssetMetadata | null
+    if (!metadata?.r2Key) throw new Error('Missing R2 key')
   } catch {
-    return jsonResponse({ error: 'corrupt metadata' }, { status: 500 })
+    return { error: 'corrupt metadata', status: 500 }
   }
   try {
     await env.R2.delete(metadata.r2Key)
   } catch (err) {
     console.warn('R2 delete failed:', err)
+    return { error: 'R2 delete failed', status: 502 }
   }
   await env.KV.delete(`asset:${assetId}`)
+  return null
+}
+
+export async function handleDeleteAsset(req: Request, env: Env, assetId: string): Promise<Response> {
+  if (req.headers.get('x-confirm-delete') !== 'true') {
+    return jsonResponse({ error: '请确认永久删除 IPA' }, { status: 400 })
+  }
+  if (!assetId) return jsonResponse({ error: 'missing assetId' }, { status: 400 })
+  const result = await deleteAsset(env, assetId)
+  if (result) return jsonResponse({ error: result.error }, { status: result.status })
   return jsonResponse({ ok: true })
+}
+
+export async function handleAssetRetention(req: Request, env: Env, assetId: string): Promise<Response> {
+  const body = await req.json<{ keep?: boolean; days?: number; confirm?: boolean }>().catch(() => null)
+  if (body?.confirm !== true || typeof body.keep !== 'boolean') {
+    return jsonResponse({ error: '请确认保留设置' }, { status: 400 })
+  }
+  const key = `asset:${assetId}`
+  const raw = await env.KV.get(key)
+  if (!raw) return jsonResponse({ error: 'IPA 已不存在' }, { status: 404 })
+  const asset = JSON.parse(raw) as AssetMetadata
+  const days = body.keep ? null : await retentionDays(env)
+  if (!body.keep && (days === null || days !== body.days)) {
+    return jsonResponse({ error: '保留策略已变化，请刷新后重新确认' }, { status: 409 })
+  }
+  const expiresAt = expirationFor(days, Date.now())
+  await env.KV.put(key, JSON.stringify({ ...asset, keep: body.keep, expiresAt }))
+  return jsonResponse({ keep: body.keep, expiresAt })
+}
+
+export async function handleAssetExport(req: Request, env: Env, assetId: string): Promise<Response> {
+  if (!await env.KV.get(`asset:${assetId}`)) {
+    return jsonResponse({ error: 'IPA 已不存在' }, { status: 404 })
+  }
+  const segment = await buildLinkSegment(env, assetId, Date.now())
+  return Response.redirect(new URL(`/d/${segment}.ipa`, req.url), 302)
 }

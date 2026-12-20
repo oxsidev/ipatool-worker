@@ -15,6 +15,8 @@ import {
   ensureInitialized,
 } from '../utils/credentials.js'
 import { Store } from '../utils/appleApi.js'
+import { describeLoginFailure, loginFailureText } from '../utils/loginFailureDetail.js'
+import { identifyStoreRegion } from '../utils/regionIdentity.js'
 
 // -- module-level singleton state --
 const accounts = ref([])
@@ -75,6 +77,9 @@ export function useAppleAccountManager() {
 
   /**
    * Verify Apple ID + optional MFA, save credentials to IndexedDB.
+   *
+   * `login` is the handle from useAppleLoginRetry(): its `signal` reaches the
+   * Apple requests so cancelling the dialog actually stops the login.
    */
   async function verifyAndAddAccount(email, password, mfa, login) {
     verifying.value = true
@@ -83,22 +88,30 @@ export function useAppleAccountManager() {
 
     try {
       const store = new Store()
-      const result = await store.authenticate(email, password, mfa || '', login)
+      const result = await store.authenticate(email, password, mfa || '', {
+        signal: login?.signal,
+      })
       login?.signal?.throwIfAborted()
 
       if (result._state !== 'success') {
-        const msg = result.customerMessage || ''
-        verifyError.value = msg || 'Apple 登录失败，请核对账号信息后重试'
+        const detail = describeLoginFailure(result)
+        verifyError.value = detail.kind === 'unknown'
+          ? (result.customerMessage || 'Apple 登录失败，请核对账号信息后重试').replace(/[。.!！]+$/, '')
+          : loginFailureText(result)
         verifyResult.value = result
         return null
       }
 
+      const identified = identifyStoreRegion({
+        accountInfo: result.accountInfo,
+        headerRegion: result.region,
+      })
       await saveAppleAccount({
         email,
         password,
         dsPersonId: result.dsPersonId,
         passwordToken: result.passwordToken,
-        region: result.region || 'US',
+        region: identified.region || result.region || '',
       })
 
       await refreshAccounts()
@@ -143,7 +156,7 @@ export function useAppleAccountManager() {
   }
 
   // auto-init first use
-  if (!_stateInitialized) refreshState()
+  if (!_stateInitialized) void refreshState().catch(() => {})
 
   return {
     accounts,

@@ -9,6 +9,7 @@ import { buildPlist, parsePlist } from './plist.js'
 
 import { reliableRequest, RequestError, responseError } from './requestReliability.js'
 import { appleRetryFeedback } from './requestFeedback.js'
+import { identifyStoreRegion, regionFromHeaders, STOREFRONT_TO_REGION } from './regionIdentity.js'
 
 async function appleRequest(operation, replaySafe) {
   const feedback = appleRetryFeedback()
@@ -25,15 +26,61 @@ async function appleRequest(operation, replaySafe) {
 
 const USER_AGENT = 'Configurator/2.17 (Macintosh; OS X 15.2; 24C5089c) AppleWebKit/0620.1.16.11.6'
 
-const STOREFRONT_REGIONS = {
-  '143441': 'US',
-  '143465': 'CN',
-  '143462': 'JP',
-  '143444': 'GB',
-  '143443': 'DE',
-  '143442': 'FR',
-  '143455': 'CA',
-  '143460': 'AU',
+// Store pod directive Apple sends back on auth/store replies. `p25` is the
+// fallback the Rust implementation uses when it has not seen one yet.
+const DEFAULT_STORE_POD = '25'
+
+// The native auth host only answers `…/native/fast/`. The bare path redirects
+// with an empty Location, and `…/native` has to be extended, so both are
+// normalised here instead of being followed.
+const NATIVE_AUTH_HOST = 'auth.itunes.apple.com'
+
+function isBuyHost(host) {
+  if (host === 'buy.itunes.apple.com') return true
+  const match = /^p(\d+)-buy\.itunes\.apple\.com$/.exec(host || '')
+  return Boolean(match)
+}
+
+export function normalizeAuthUrl(raw) {
+  let url
+  try {
+    url = new URL(raw)
+  } catch {
+    return raw
+  }
+  if (isBuyHost(url.hostname) && url.pathname.replace(/\/+$/, '') === '/WebObjects/MZFinance.woa/wa/authenticate') {
+    url.pathname = '/WebObjects/MZFinance.woa/wa/authenticate/'
+    return url.toString()
+  }
+  if (url.hostname !== NATIVE_AUTH_HOST) return raw
+  let path = url.pathname.replace(/\/+$/, '')
+  if (!path.endsWith('/fast')) path += '/fast'
+  url.pathname = `${path}/`
+  return url.toString()
+}
+
+/** Only ever send credentials back to Apple's own HTTPS auth hosts. */
+function approvedAuthEndpoint(value) {
+  let url
+  try {
+    url = new URL(value)
+  } catch {
+    return null
+  }
+  if (url.protocol !== 'https:') return null
+  if (url.username || url.password || url.port) return null
+  if (url.hostname !== NATIVE_AUTH_HOST && !isBuyHost(url.hostname)) return null
+  return url.toString()
+}
+
+function podFromHeaders(headers) {
+  const headerPod = headers?.pod
+  if (headerPod && validPod(headerPod)) return String(headerPod).trim()
+  return null
+}
+
+function validPod(value) {
+  return Boolean(value) && /^\d{1,10}$/.test(String(value).trim())
 }
 
 function bytesToBase64(bytes) {
@@ -54,60 +101,66 @@ function base64ToBytes(b64) {
 
 // The Worker signs the exact body it forwards, so `sapSignature` is a request
 // to sign — never a signature computed here.
-async function proxyFetch({ url, method = 'GET', headers = {}, bodyBytes, sapSignature = false, signal: externalSignal }) {
-  const replaySafe = method === 'GET' || method === 'HEAD'
-  try {
-    return await appleRequest(async (signal) => {
-      const resp = await fetch('/apple/proxy', {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          url,
-          method,
-          headers,
-          body: bodyBytes ? bytesToBase64(bodyBytes) : undefined,
-          sapSignature: sapSignature || undefined,
-        }),
-        signal: externalSignal ? AbortSignal.any([signal, externalSignal]) : signal,
-      }).catch((error) => {
-        if (error instanceof TypeError) error.network = true
-        throw error
-      })
-      if (!resp.ok) {
-        const detail = await resp.json().catch(() => null)
-        if (detail?.error === 'sap unavailable') {
-          const err = new RequestError('upstream', 502)
-          err.message = 'Apple 登录签名失败（' + (detail.step || 'sign') + '）：' + sapHint(detail)
-          err.sap = detail
-          err.proxy = true
-          throw err
-        }
-        const err = responseError(resp, detail?.code)
+async function proxyFetch({ url, method = 'GET', headers = {}, bodyBytes, sapSignature = false, signal: externalSignal, replaySafe }) {
+  return appleRequest(async (signal) => {
+    const resp = await fetch('/apple/proxy', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url,
+        method,
+        headers,
+        body: bodyBytes ? bytesToBase64(bodyBytes) : undefined,
+        sapSignature: sapSignature || undefined,
+      }),
+      signal: externalSignal ? AbortSignal.any([signal, externalSignal]) : signal,
+    }).catch((error) => {
+      if (error instanceof TypeError) error.network = true
+      throw error
+    })
+    if (!resp.ok) {
+      const detail = await resp.json().catch(() => null)
+      if (detail?.error === 'sap unavailable') {
+        const err = new RequestError('upstream', 502)
+        err.message = 'Apple 登录签名失败（' + (detail.step || 'sign') + '）：' + sapHint(detail)
+        err.sap = detail
         err.proxy = true
-        err.retryAfter ??= resp.headers.get('Retry-After')
         throw err
       }
-      const json = await resp.json()
-      const result = {
-        status: json.status,
-        headers: json.headers || {},
-        finalUrl: json.finalUrl,
-      }
-      if (replaySafe && result.status === 429) throw upstreamError(result)
-      return {
-        ...result,
-        body: json.body ? base64ToBytes(json.body) : new Uint8Array(),
-      }
-    }, replaySafe)
-  } catch (e) {
-    if (e instanceof RequestError && (e.code === 'network' || e.code === 'timeout')) e.network = true
-    throw e
-  }
+      const err = responseError(resp, detail?.code)
+      err.proxy = true
+      err.retryAfter ??= resp.headers.get('Retry-After')
+      throw err
+    }
+    const json = await resp.json()
+    const result = {
+      status: json.status,
+      headers: json.headers || {},
+      finalUrl: json.finalUrl,
+    }
+    // Redirects are followed by the Worker on our behalf; whatever the last hop
+    // was, its response is what the caller parses. A 429 is surfaced as an
+    // error so the caller's retry policy sees the rate limit instead of having
+    // to inspect every plist.
+    if (result.status === 429) throw upstreamError(result)
+    return {
+      ...result,
+      body: json.body ? base64ToBytes(json.body) : new Uint8Array(),
+    }
+  }, replaySafe ?? (method === 'GET' || method === 'HEAD')).catch((error) => {
+    // The retry loop wraps anything that is not a RequestError into a generic
+    // `unknown`; a failed proxy request keeps its own classification so the
+    // caller can still tell rate limiting from a network drop.
+    if (error instanceof RequestError && (error.code === 'network' || error.code === 'timeout')) {
+      error.network = true
+    }
+    throw error
+  })
 }
 
 function upstreamError({ status, headers }) {
-  if (status === 429) return new RequestError('rate_limit', status, headers['retry-after'])
+  if (status === 429) return new RequestError('rate_limit', status, headers?.['retry-after'])
   const code = status === 401 || status === 403 ? 'auth' : status >= 500 ? 'upstream' : 'unknown'
   return new RequestError(code, status)
 }
@@ -151,119 +204,283 @@ function ensureGuidQuery(endpoint, guid) {
   return endpoint + (endpoint.includes('?') ? '&' : '?') + 'guid=' + guid
 }
 
-function normalizeRegionCandidate(raw) {
-  if (!raw) return null
-  const trimmed = String(raw).trim()
-  if (!trimmed) return null
-  const alpha = trimmed.replace(/[^a-zA-Z]/g, '').toUpperCase()
-  if (alpha.length >= 2 && alpha.length <= 3) return alpha
-  const digits = trimmed.match(/^\d+/)?.[0]
-  if (digits && STOREFRONT_REGIONS[digits]) return STOREFRONT_REGIONS[digits]
-  return null
+/**
+ * `X-Apple-Store-Front` for a region: the numeric storefront plus its language
+ * and ring ids (e.g. `143465-19,29`). Apple answers an app the account does not
+ * own in *that* storefront with "not available", so the account's own region
+ * has to travel with every store call.
+ */
+const STOREFRONT_HEADERS = {
+  CN: '143465-19,29',
+  US: '143441-1,29',
+  JP: '143462-9,29',
+  GB: '143444-2,29',
+  UK: '143444-2,29',
+  DE: '143443-2,29',
+  FR: '143442-3,29',
+  CA: '143455-6,29',
+  AU: '143460-14,29',
+  HK: '143463-20,29',
+  TW: '143470-20,29',
+  KR: '143466-19,29',
+  SG: '143464-2,29',
 }
 
-function extractRegionFromHeaders(headers) {
-  const keys = ['x-set-apple-store-front', 'x-apple-store-front', 'x-apple-storefront']
-  for (const k of keys) {
-    const v = headers[k] || headers[k.toLowerCase()]
-    if (v) {
-      const r = normalizeRegionCandidate(v)
-      if (r) return r
+export function storefrontHeader(region) {
+  const clean = String(region || '').trim().toUpperCase()
+  if (!clean) return null
+  if (STOREFRONT_HEADERS[clean]) return STOREFRONT_HEADERS[clean]
+  const code = /^\d{5,6}$/.test(clean)
+    ? clean
+    : Object.keys(STOREFRONT_TO_REGION).find((key) => STOREFRONT_TO_REGION[key] === clean)
+  return code ? `${code}-1,29` : null
+}
+
+/**
+ * Apple's sign-in answer, classified for the caller.
+ *
+ * `-5000` is Apple's "Check the account information you entered and try
+ * again" — a wrong Apple ID or password, not a verification-code prompt. It is
+ * returned both when the credentials are wrong and on the first attempt of a
+ * correct sign-in, which is why the first attempt is retried once. A real
+ * two-factor prompt comes back as `-1006` / `-1007` (or carries
+ * `verificationRequired`), and only that is reported as `mfa`.
+ */
+const MFA_FAILURE_TYPES = new Set(['-1006', '-1007', 'mfaRequired', 'verificationRequired'])
+
+function isMfaChallenge(result) {
+  const failureType = String(result?.failureType ?? '')
+  if (MFA_FAILURE_TYPES.has(failureType)) return true
+  if (result?.verificationRequired === true) return true
+  const message = String(result?.customerMessage || '')
+  return /验证码|verification code|two-factor|two factor|two-step|two step/i.test(message)
+}
+
+function failureMessageFor(result) {
+  if (result._state === 'failure') return result.customerMessage
+  if (isMfaChallenge(result)) return 'Apple 账号需要二次验证码'
+  if (String(result.failureType ?? '') === '-5000') return 'Apple ID 或密码不正确，请重新输入'
+  if (/locked|disabled/i.test(String(result.customerMessage || ''))) {
+    return 'Apple 账号已锁定或停用，请先到 Apple 官网恢复账号'
+  }
+  return 'Apple 登录失败，请核对账号和密码后重试'
+}
+
+/**
+ * Give Apple's download answer a structured `failureType` even when the code is
+ * hidden in `metrics.messageCode` or only spelled out in the customer text.
+ *
+ * Apple answers an app this account never obtained with an empty songList and
+ * often no failureType at all, so "no items" alone cannot be shown as a network
+ * error: it has to become a licence/ownership message the user can act on.
+ * Codes mirror the Rust implementation: `2042` = sign-in required,
+ * `9610` = licence not found for this account.
+ */
+const SIGN_IN_TEXT =
+  /^(sign in to the itunes store|sign-in required)$|登录到 iTunes Store/i
+const REDOWNLOAD_UNAVAILABLE_TEXT =
+  /redownload unavailable with this apple|not available for this apple account|bought by a different user|license not found|重新下载不可用|未找到许可|无法使用此.+重新下载|无法重新下载/i
+
+function collapseWhitespace(value) {
+  return String(value || '').split(/\s+/).filter(Boolean).join(' ')
+}
+
+export function normalizeDownloadFailure(result) {
+  if (Array.isArray(result?.songList) && result.songList.length > 0) return result
+  if (!result || typeof result !== 'object') return result
+
+  let failure = collapseWhitespace(result.failureType).trim()
+  if (!failure) {
+    const code = collapseWhitespace(result.metrics?.messageCode).trim()
+    if (code) {
+      failure = code
+      result.failureType = code
     }
   }
-  return null
+  if (failure === '2034' || failure === '2042') return result
+
+  const customerMessage = collapseWhitespace(result.customerMessage)
+  const dialog = result.dialog || {}
+  const dialogMessage = collapseWhitespace(dialog.message)
+  const dialogExplanation = collapseWhitespace(dialog.explanation)
+
+  if (SIGN_IN_TEXT.test(customerMessage) || SIGN_IN_TEXT.test(dialogMessage)) {
+    result.failureType = '2042'
+    return result
+  }
+  if (
+    REDOWNLOAD_UNAVAILABLE_TEXT.test(customerMessage) ||
+    REDOWNLOAD_UNAVAILABLE_TEXT.test(dialogMessage) ||
+    REDOWNLOAD_UNAVAILABLE_TEXT.test(dialogExplanation)
+  ) {
+    result.failureType = '9610'
+    if (!customerMessage && dialogMessage) result.customerMessage = dialogMessage
+  }
+  return result
+}
+
+/** What the user should do about a failed download answer. */
+export function downloadFailureMessage(result) {
+  const failureType = String(result?.failureType ?? '')
+  if (failureType === '9610') return '该 Apple ID 没有此应用的许可，请先在该账号的 App Store 获取一次'
+  if (failureType === '2034') return '登录状态已失效，请到设置里重新登录该账号'
+  if (failureType === '2042') return 'Apple 要求重新登录，请到设置里重新登录该账号'
+  if (/不再可用|no longer available/i.test(String(result?.customerMessage || ''))) {
+    return '此应用在当前的 App Store 地区已下架'
+  }
+  const message = collapseWhitespace(result?.customerMessage)
+  if (message && !/^[-\d]+$/.test(message)) return message
+  if (failureType) return 'Apple 没有返回下载地址，请稍后重试'
+  return 'Apple 没有返回下载地址，可能该账号还没有获取过这个应用'
 }
 
 export class Store {
   constructor() {
     this.guid = generateGuid()
+    this.pod = DEFAULT_STORE_POD
   }
 
-  async _resolveAuthEndpoint() {
+  /**
+   * Follow the store pod Apple directs us to. Sending buyProduct /
+   * volumeStoreDownloadProduct to a pod that has since moved answers with an
+   * account error instead of the product, so every reply is inspected.
+   */
+  _observePod(headers, url) {
+    const fromHeader = podFromHeaders(headers)
+    if (fromHeader) {
+      this.pod = fromHeader
+      return
+    }
+    try {
+      const match = /^p(\d+)-buy\.itunes\.apple\.com$/.exec(new URL(url).hostname)
+      if (match) this.pod = match[1]
+    } catch {
+      // A non-buy host simply carries no pod information.
+    }
+  }
+
+  _storeEndpoint(action) {
+    return `https://p${this.pod}-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/${action}?guid=${this.guid}`
+  }
+
+  _storeHeaders(authInfo) {
+    const headers = {
+      'User-Agent': USER_AGENT,
+      'Content-Type': 'application/x-apple-plist',
+      Accept: 'application/x-apple-plist, text/xml, application/xml, */*',
+    }
+    if (authInfo?.dsPersonId) {
+      headers['X-Dsid'] = authInfo.dsPersonId
+      headers['iCloud-DSID'] = authInfo.dsPersonId
+    }
+    if (authInfo?.passwordToken) headers['X-Token'] = authInfo.passwordToken
+    const storefront = storefrontHeader(authInfo?.region)
+    if (storefront) headers['X-Apple-Store-Front'] = storefront
+    return headers
+  }
+
+  async _resolveAuthEndpoint(signal) {
     const url = `https://init.itunes.apple.com/bag.xml?guid=${this.guid}`
     const r = await proxyFetch({
       url,
       method: 'GET',
       headers: { 'User-Agent': USER_AGENT, Accept: 'application/xml' },
+      signal,
     })
     if (r.status !== 200) throw new Error(`bag returned ${r.status}`)
     const parsed = parsePlist(utf8(r.body))
-    const ep = parsed?.urlBag?.authenticateAccount
-    if (!ep) throw new Error('bag missing urlBag.authenticateAccount')
+    // Newer bags put authenticateAccount at the top level, older ones nest it
+    // under urlBag. Both are in the wild, so both are accepted.
+    const ep = parsed?.authenticateAccount || parsed?.urlBag?.authenticateAccount
+    if (!ep) throw new Error('bag missing authenticateAccount')
+    // The bag reply itself carries the store pod directive.
+    this._observePod(r.headers, r.finalUrl || url)
     return ep
   }
 
-  async authenticate(email, password, mfa) {
-    const fallback = `https://auth.itunes.apple.com/auth/v1/native/fast?guid=${this.guid}`
+  async authenticate(email, password, mfa, { signal } = {}) {
+    signal?.throwIfAborted()
     let endpoint
     try {
-      endpoint = await this._resolveAuthEndpoint()
+      endpoint = normalizeAuthUrl(await this._resolveAuthEndpoint(signal))
     } catch (e) {
       signal?.throwIfAborted()
-      if (e instanceof RequestError && ['rate_limit', 'timeout'].includes(e.code)) throw e
+      if (e instanceof RequestError && ['rate_limit', 'timeout', 'auth'].includes(e.code)) throw e
       if (e.status === 429) throw e
-      console.warn('Apple endpoint discovery failed, using fallback')
-      endpoint = fallback
+      // Endpoint discovery is best-effort: the documented native host is used
+      // when the bag is unreachable.
+      endpoint = null
     }
-    let url = ensureGuidQuery(endpoint, this.guid)
+    const nativeFallback = `https://auth.itunes.apple.com/auth/v1/native/fast/?guid=${this.guid}`
+    let url = ensureGuidQuery(approvedAuthEndpoint(endpoint) ?? nativeFallback, this.guid)
     let inferredRegion = null
-    let lastResult = {}
-    const cleanMfa = (mfa || '').replace(/\s+/g, '')
+    let lastResult = null
+    const cleanMfa = String(mfa || '').replace(/\s+/g, '')
 
-    for (let attempt = 1; attempt <= 4; attempt++) {
-      const combinedPassword = password + cleanMfa
+    // `attempt` tells Apple which sign-in step this is: 4 = Apple ID +
+    // password, 2 = the verification code for the session the password step
+    // opened. Sending anything else makes Apple answer with a challenge we
+    // cannot resolve.
+    const step = cleanMfa ? '2' : '4'
+
+    for (let round = 1; round <= 2; round++) {
+      signal?.throwIfAborted()
       const bodyXml = buildPlist({
         appleId: email,
-        attempt: String(attempt),
-        createSession: 'true',
+        attempt: step,
         guid: this.guid,
-        password: combinedPassword,
+        password: `${password}${cleanMfa}`,
         rmp: '0',
         why: 'signIn',
       })
-      const bodyBytes = new TextEncoder().encode(bodyXml)
 
-      const r = await proxyFetch({
-        url,
-        method: 'POST',
-        headers: {
-          'User-Agent': USER_AGENT,
-          'Content-Type': 'application/x-apple-plist',
-        },
-        bodyBytes,
-        // Apple rejects unsigned sign-in requests (403 since 2026-08); the
-        // signature is produced in the Worker over these exact bytes. It is a
-        // separate step from the request so a signing failure is reported as
-        // such instead of looking like bad credentials.
-        sapSignature: true,
-      }).catch((e) => {
+      let r
+      try {
+        r = await proxyFetch({
+          url,
+          method: 'POST',
+          headers: {
+            'User-Agent': USER_AGENT,
+            'Content-Type': 'application/x-apple-plist',
+          },
+          bodyBytes: new TextEncoder().encode(bodyXml),
+          signal,
+          // Apple rejects unsigned sign-in requests (403 since 2026-08); the
+          // signature is produced in the Worker over these exact bytes. It is a
+          // separate step from the request so a signing failure is reported as
+          // such instead of looking like bad credentials.
+          sapSignature: true,
+        })
+      } catch (e) {
+        if (signal?.aborted) throw e
         if (!e.sap) throw e
         return { _state: 'failure', failureType: 'SapSigningError', customerMessage: e.message }
-      })
-      if (r._state === 'failure') return r
+      }
 
-      const region = extractRegionFromHeaders(r.headers)
+      this._observePod(r.headers, r.finalUrl || url)
+      const region = regionFromHeaders(r.headers)
       if (region) inferredRegion = region
 
-      // 302 redirect handling
-      if (r.status === 301 || r.status === 302) {
-        const loc = r.headers['location'] || r.headers['Location']
-        if (loc) {
-          let next
-          try {
-            next = new URL(loc, url).toString()
-          } catch {
-            next = null
-          }
-          if (next) {
-            url = ensureGuidQuery(next, this.guid)
+      // A redirect we cannot follow (the Worker follows the ones it trusts) is
+      // a terminal answer, never something to replay against the same URL.
+      if (r.status >= 300 && r.status < 400) {
+        const location = r.headers.location
+        const next = location ? normalizeAuthUrl(new URL(location, url).toString()) : null
+        const target = next ? approvedAuthEndpoint(next) : null
+        if (target) {
+          const nextUrl = ensureGuidQuery(target, this.guid)
+          if (nextUrl !== url) {
+            // A redirect to a pod host is itself the pod directive.
+            this._observePod({}, nextUrl)
+            url = nextUrl
+            round -= 1
             continue
           }
         }
         return {
           _state: 'failure',
           failureType: 'RedirectError',
-          customerMessage: 'Apple 登录重定向异常，请重新开始登录流程',
+          customerMessage: 'Apple 登录地址异常，请稍后重试',
         }
       }
 
@@ -279,21 +496,17 @@ export class Store {
         }
       }
       if (r.status >= 400 && !result?.failureType && !result?.customerMessage) throw upstreamError(r)
-      if (inferredRegion) result.region = inferredRegion
-
-      const failureType = result?.failureType || ''
-      // Apple sometimes returns -5000 on first attempt even with correct password;
-      // automatically retry once.
-      if (attempt === 1 && failureType === '-5000') {
-        lastResult = result
-        continue
-      }
       lastResult = result
+
+      // Apple sometimes answers the first sign-in with https://-5000 even for a
+      // correct password; replaying once is the documented workaround. A
+      // verification-code reply is not retried — that needs the user's code.
+      if (round === 1 && String(result?.failureType ?? '') === '-5000' && !cleanMfa) continue
       break
     }
 
-    const out = { ...lastResult }
-    const success = lastResult.dsPersonId || lastResult.passwordToken
+    const out = { ...(lastResult || {}) }
+    const success = Boolean(lastResult?.dsPersonId || lastResult?.passwordToken)
     if (success) {
       delete out.customerMessage
       out._state = 'success'
@@ -302,22 +515,31 @@ export class Store {
       const display = [addr.firstName, addr.lastName].filter(Boolean).join(' ').trim()
       if (display) out.displayName = display
       if (ai.appleId) out.email = ai.appleId
-      const region = normalizeRegionCandidate(addr.countryCode || ai.countryCode || ai.storefront)
-      if (region) out.region = region
-      else if (inferredRegion) out.region = inferredRegion
-    } else {
-      const message = lastResult.customerMessage
-      out.customerMessage = typeof message === 'string' &&
-        ['验证码', 'verification', 'two-factor', 'two step'].some(term => message.includes(term))
-        ? 'Apple 账号需要验证码'
-        : 'Apple 登录失败，请检查账号和登录状态'
-      out._state = 'failure'
+      const identified = identifyStoreRegion({
+        accountInfo: ai,
+        address: addr,
+        headerRegion: inferredRegion,
+      })
+      if (identified.region) out.region = identified.region
+      return out
     }
+
+    // Some failures only carry the text in dialog.explanation.
+    const originalMessage = out.customerMessage || out.dialog?.explanation || ''
+    if (!out.customerMessage && originalMessage) out.customerMessage = originalMessage
+    const guided = failureMessageFor({ ...lastResult, customerMessage: originalMessage })
+    // A region mismatch has to stay in the text: the guided fallback would
+    // hide it, and the account screen classifies "区域不符" from that text.
+    out.customerMessage = /storefront|not in this store|not valid for use in the|区域不符|地区不一致|商店不一致/i.test(originalMessage)
+      ? originalMessage
+      : guided
+    out._state = 'failure'
+    if (isMfaChallenge(lastResult)) out.needsMfa = true
     return out
   }
 
   async ensureLicense(appIdentifier, appVerId, authInfo) {
-    const url = `https://p25-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/buyProduct?guid=${this.guid}`
+    const url = this._storeEndpoint('buyProduct')
     const fields = {
       appExtVrsId: appVerId || '0',
       hasAskedToFulfillPreorder: 'true',
@@ -334,22 +556,13 @@ export class Store {
     }
     if (appVerId) fields.externalVersionId = appVerId
     const bodyXml = buildPlist(fields)
-    const headers = {
-      'User-Agent': USER_AGENT,
-      'Content-Type': 'application/x-apple-plist',
-      Accept: 'application/x-apple-plist, text/xml, application/xml, */*',
-    }
-    if (authInfo?.dsPersonId) {
-      headers['X-Dsid'] = authInfo.dsPersonId
-      headers['iCloud-DSID'] = authInfo.dsPersonId
-    }
-    if (authInfo?.passwordToken) headers['X-Token'] = authInfo.passwordToken
     const r = await proxyFetch({
       url,
       method: 'POST',
-      headers,
+      headers: this._storeHeaders(authInfo),
       bodyBytes: new TextEncoder().encode(bodyXml),
     })
+    this._observePod(r.headers, r.finalUrl || url)
     const result = parseAppleResult(r)
     const failureType = result?.failureType || ''
     result._state = failureType ? 'failure' : 'success'
@@ -357,34 +570,29 @@ export class Store {
   }
 
   async downloadProduct(appIdentifier, appVerId, authInfo) {
-    const url = `https://p25-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/volumeStoreDownloadProduct?guid=${this.guid}`
+    const url = this._storeEndpoint('volumeStoreDownloadProduct')
     const fields = {
       creditDisplay: '',
       guid: this.guid,
       salableAdamId: appIdentifier,
+      // Apple expects the numeric app id here too; "0" means "no device
+      // serial", which is what a Mac/Configurator client sends.
+      serialNumber: '0',
     }
     if (appVerId) fields.externalVersionId = appVerId
     const bodyXml = buildPlist(fields)
-    const headers = {
-      'User-Agent': USER_AGENT,
-      'Content-Type': 'application/x-apple-plist',
-      Accept: 'application/x-apple-plist, text/xml, application/xml, */*',
-    }
-    if (authInfo?.dsPersonId) {
-      headers['X-Dsid'] = authInfo.dsPersonId
-      headers['iCloud-DSID'] = authInfo.dsPersonId
-    }
-    if (authInfo?.passwordToken) headers['X-Token'] = authInfo.passwordToken
     const r = await proxyFetch({
       url,
       method: 'POST',
-      headers,
+      headers: this._storeHeaders(authInfo),
       bodyBytes: new TextEncoder().encode(bodyXml),
     })
-    const result = parseAppleResult(r)
+    this._observePod(r.headers, r.finalUrl || url)
+    const result = normalizeDownloadFailure(parseAppleResult(r))
     const failureType = result?.failureType || ''
     const songList = Array.isArray(result?.songList) ? result.songList : []
     result._state = failureType || songList.length === 0 ? 'failure' : 'success'
+    if (result._state === 'failure') result.customerMessage = downloadFailureMessage(result)
     return result
   }
 }
@@ -416,6 +624,7 @@ function fetchCatalog(url) {
     const resp = await fetch(url, { mode: 'cors', signal })
     if (!resp.ok) throw responseError(resp)
     const json = await resp.json()
-    return json.results || []
+    if (!Array.isArray(json?.results)) throw new Error('Apple 返回的应用目录无法解析')
+    return json.results
   }, true)
 }

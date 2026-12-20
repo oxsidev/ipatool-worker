@@ -26,9 +26,6 @@ export const useAppStore = defineStore('app', () => {
       const data = await auth.whoami()
       authState.value.user = data?.authenticated ? { username: data.username } : null
       return !!authState.value.user
-    } catch {
-      authState.value.user = null
-      return false
     } finally {
       authState.value.checked = true
       authState.value.loading = false
@@ -43,9 +40,7 @@ export const useAppStore = defineStore('app', () => {
   }
 
   async function logoutAdmin() {
-    try {
-      await auth.logout()
-    } catch {}
+    await auth.logout()
     authState.value.user = null
     authState.value.checked = true
   }

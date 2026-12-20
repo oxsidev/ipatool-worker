@@ -161,14 +161,17 @@ it('backs up and selectively restores through a Folder-style DAV class 1 mock', 
   })
   vi.stubGlobal('fetch', upstream)
   const session = { username: 'owner', createdAt: Date.now(), lastSeenAt: Date.now() }
-  const env = { KV: { get: async key => key === 'sess:test-admin' ? JSON.stringify(session) : null } }
+  const env = { USERNAME: 'owner', KV: { get: async key => key === 'sess:test-admin' ? JSON.stringify(session) : null } }
   const request = (path, init) => worker.fetch(new Request(new URL(path, proxyUrl), {
     ...init, headers: { ...init.headers, cookie: 'sid=test-admin' },
   }), env, {})
   const config = { url: destination, username: 'alone', password: 'test-password', directory: 'ipatool/账 户' }
   const dav = createDav(config, request, DOMParser)
   await expect(createDav({ ...config, password: 'incorrect' }, request, DOMParser).test()).rejects.toThrow('鉴权失败')
-  await dav.test()
+  expect((await dav.test()).pathname).toBe('/dav/ipatool/')
+  await expect(dav.list()).rejects.toThrow('WebDAV 备份目录不存在')
+  const expired = createDav(config, (path, init) => worker.fetch(new Request(new URL(path, proxyUrl), init), env, {}), DOMParser)
+  await expect(expired.test()).rejects.toThrow('管理员会话已过期')
   const accounts = new Map([[first.email, first], [second.email, second]])
   const results = await backupAccounts([...accounts.keys()], email => accounts.get(email), dav, master)
   expect(results.every(result => result.ok)).toBe(true)

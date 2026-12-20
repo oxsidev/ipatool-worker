@@ -25,7 +25,6 @@
           autocomplete="username"
           placeholder="请输入用户名"
           :error="loginErrors.username"
-          @keyup.enter="handleLogin"
         />
 
         <MobileInput
@@ -36,20 +35,12 @@
           autocomplete="current-password"
           placeholder="请输入密码"
           :error="loginErrors.password"
-          @keyup.enter="handleLogin"
         />
 
         <button
           type="submit"
-          class="hidden"
-          aria-hidden="true"
-        />
-
-        <button
-          type="button"
           class="login-btn"
           :disabled="loginLoading"
-          @click="handleLogin"
         >
           {{ buttonLabel }}
         </button>
@@ -74,9 +65,6 @@
       </p>
 
       <div class="mt-6 text-center">
-        <p class="mb-2 text-[12px] text-txt-tertiary dark:text-txt-dark-tertiary">
-          首次登录需要修改初始密码
-        </p>
         <p class="text-[12px] text-txt-tertiary dark:text-txt-dark-tertiary">
           v{{ appVersion }}
         </p>
@@ -129,27 +117,28 @@ function clearLoginErrors() {
 
 function validateLoginForm() {
   clearLoginErrors()
-  if (!loginForm.username) {
+  if (!loginForm.username.trim()) {
     loginErrors.username = '请输入用户名'
-    throw new Error('请输入用户名')
+    return false
   }
   if (!loginForm.password) {
     loginErrors.password = '请输入密码'
-    throw new Error('请输入密码')
+    return false
   }
+  return true
 }
 
 const handleLogin = async () => {
   if (loginLoading.value) return
   loginError.value = ''
   clearLoginErrors()
+  if (!validateLoginForm()) return
+  if (offline.value) {
+    failedWhileOffline.value = true
+    loginError.value = OFFLINE_ERROR
+    return
+  }
   try {
-    validateLoginForm()
-    if (offline.value) {
-      failedWhileOffline.value = true
-      loginError.value = OFFLINE_ERROR
-      return
-    }
     loginLoading.value = true
     await appStore.loginAdmin(loginForm.username, loginForm.password)
     clearDraft(DRAFT_KEY)
@@ -163,7 +152,7 @@ const handleLogin = async () => {
       failedWhileOffline.value = true
       loginError.value = OFFLINE_ERROR
     } else {
-      loginError.value = e?.message || '登录失败'
+      loginError.value = e?.status ? e.message : '登录失败，请检查连接后重试'
     }
     Toast.error(loginError.value)
   } finally {
@@ -183,8 +172,10 @@ watch(online, (isOnline, wasOnline) => {
 
 <style scoped>
 .login-shell {
+  height: 100%;
   min-height: 100%;
   overflow-y: auto;
+  align-items: safe center;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
   padding-bottom: max(40px, var(--kb-inset-bottom, 0px));

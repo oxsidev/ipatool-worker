@@ -31,23 +31,36 @@
         </div>
       </div>
 
+      <form class="retention" @submit.prevent="savePolicy">
+        <label for="ipa-days">新归档保留天数</label>
+        <input id="ipa-days" v-model="policyInput" type="number" min="1" max="3650"
+          placeholder="长期保留" :disabled="busy || loading">
+        <button class="btn" :disabled="busy || loading">保存策略</button>
+        <details>
+          <summary>ⓘ 保留规则</summary>
+          留空即长期保留。策略适用于之后归档的 IPA。单项启用到期时，从确认当天重新计时
+        </details>
+      </form>
+      <p v-if="feedback" role="status">{{ feedback }}</p>
+
       <!-- Batch actions toolbar -->
       <div
-        v-if="assets.length"
+        v-if="assets.length && !loadError"
         class="batch-toolbar"
       >
         <label class="select-all">
+          <span>全选</span>
           <input
             type="checkbox"
+            :disabled="mutationPending || loading"
             :checked="allSelected"
             @change="toggleSelectAll"
           >
-          <span>全选</span>
         </label>
         <button
           v-if="selectedIds.length"
           class="btn batch-delete"
-          :disabled="batchDeleting"
+          :disabled="mutationPending || loading"
           @click="onBatchDelete"
         >
           {{ batchDeleting ? '批量删除中…' : `删除选中 (${selectedIds.length})` }}
@@ -66,11 +79,15 @@
       >
         加载中…
       </div>
+      <div v-else-if="loadError" class="empty" role="alert">
+        <p>{{ loadError }}</p>
+        <MobileButton size="small" @click="load">重试</MobileButton>
+      </div>
       <div
         v-else-if="!assets.length"
         class="empty"
       >
-        还没有任何已签 IPA。先去"下载"页生成一个。
+        暂无已签名的 IPA，可前往首页下载并签名
       </div>
       <div
         v-else
@@ -82,13 +99,6 @@
           class="item"
           :class="{ selected: isSelected(a.assetId) }"
         >
-          <label class="checkbox-cell">
-            <input
-              type="checkbox"
-              :checked="isSelected(a.assetId)"
-              @change="toggleSelect(a.assetId)"
-            >
-          </label>
           <div class="info">
             <div class="title">
               {{ a.title }}
@@ -97,18 +107,36 @@
               版本 {{ a.version }} · {{ formatSize(a.size) }} · <code>{{ a.bundleId }}</code>
             </div>
             <div class="meta-tiny">
-              {{ formatDate(a.uploadedAt) }} · ID {{ a.assetId.slice(0, 8) }}
+              {{ formatDate(a.uploadedAt) }} · {{ a.keep === false && a.expiresAt ? `到期 ${formatDate(a.expiresAt)}` : '长期保留' }}
             </div>
           </div>
+          <label class="checkbox-cell">
+            <input
+              type="checkbox"
+              :aria-label="`选择 ${a.title}`"
+              :checked="isSelected(a.assetId)"
+              :disabled="mutationPending"
+              @change="toggleSelect(a.assetId)"
+            >
+          </label>
           <div class="actions">
+            <a class="btn" :href="`/r2/export/${a.assetId}`" @click="feedback = '正在请求导出'">导出 IPA</a>
+            <button
+              v-if="a.keep === false || days !== null"
+              class="btn"
+              :disabled="busy"
+              @click="changeKeep(a)"
+            >{{ a.keep === false ? '长期保留' : '启用到期' }}</button>
             <a
+              v-if="a.linkSegment !== null"
               class="btn install"
-              :href="`/i/${a.assetId}`"
+              :href="`/i/${a.linkSegment || a.assetId}`"
+              rel="noopener noreferrer"
               target="_blank"
             >装机</a>
             <button
               class="btn delete"
-              :disabled="deletingId === a.assetId"
+              :disabled="mutationPending"
               @click="onDelete(a.assetId)"
             >
               {{ deletingId === a.assetId ? '删除中…' : '删除' }}
@@ -121,15 +149,61 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onActivated, ref } from 'vue'
+import MobileButton from './MobileButton.vue'
+import { Confirm } from './MobileConfirm.vue'
+import { Toast } from './MobileToast.vue'
 import { apiFetch } from '../utils/api.js'
 
 const loading = ref(true)
+const loadError = ref('')
 const assets = ref([])
 const deletingId = ref(null)
 const batchDeleting = ref(false)
+const mutationPending = computed(() => batchDeleting.value || deletingId.value !== null)
 const storage = ref(null)
 const selectedIds = ref([])
+const days = ref(null)
+const policyInput = ref('')
+const busy = ref(false)
+const feedback = ref('')
+
+async function savePolicy() {
+  const next = policyInput.value === '' ? null : Number(policyInput.value)
+  if (!confirm(next === null ? '确认之后归档的 IPA 长期保留？' : `确认之后归档的 IPA 保留 ${next} 天？`)) return
+  await updateRetention('/r2/retention', { days: next }, data => {
+    days.value = data.days
+    policyInput.value = data.days ?? ''
+  })
+}
+
+async function changeKeep(asset) {
+  const keep = asset.keep === false
+  if (!confirm(keep ? '确认长期保留这个 IPA？' : `确认这个 IPA 从现在起保留 ${days.value} 天？`)) return
+  await updateRetention(`/r2/keep/${asset.assetId}`, { keep, days: days.value }, data => {
+    asset.keep = data.keep
+    asset.expiresAt = data.expiresAt
+  })
+}
+
+async function updateRetention(url, body, apply) {
+  busy.value = true
+  feedback.value = '正在保存…'
+  try {
+    const { response, data } = await apiFetch(url, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...body, confirm: true }),
+    })
+    if (!response.ok) throw new Error(data?.error)
+    apply(data)
+    feedback.value = '保留设置已保存'
+  } catch (error) {
+    feedback.value = error.message || '保存失败，请重试'
+  } finally {
+    busy.value = false
+  }
+}
 
 /* ── Helpers ── */
 
@@ -195,72 +269,101 @@ function toggleSelectAll() {
 
 async function load() {
   loading.value = true
+  loadError.value = ''
   try {
     const { response, data } = await apiFetch('/r2/list', { method: 'GET' })
-    if (response.ok && Array.isArray(data?.assets)) {
-      assets.value = data.assets
-    } else {
-      assets.value = []
-    }
-    if (data?.storage) {
-      storage.value = data.storage
-    }
+    if (!response.ok || !Array.isArray(data?.assets)) throw new Error()
+    assets.value = data.assets
+    days.value = data.retentionDays ?? null
+    policyInput.value = days.value ?? ''
+    storage.value = data.storage || null
+    const ids = new Set(assets.value.map(asset => asset.assetId))
+    selectedIds.value = selectedIds.value.filter(id => ids.has(id))
   } catch {
-    assets.value = []
+    loadError.value = '无法加载 IPA 列表'
   } finally {
     loading.value = false
   }
 }
 
-/* ── Single delete ── */
+async function confirmDelete(count) {
+  return Confirm.show({
+    title: '删除 IPA',
+    message: `确定从 R2 永久删除 ${count} 个 IPA？`,
+    confirmText: '删除',
+    type: 'danger',
+  })
+}
 
 async function onDelete(assetId) {
-  if (!confirm('确认删除这个 IPA？将从 R2 永久移除。')) return
+  if (mutationPending.value) return
   deletingId.value = assetId
   try {
-    await apiFetch(`/r2/object/${assetId}`, { method: 'DELETE' })
-    assets.value = assets.value.filter(a => a.assetId !== assetId)
-    selectedIds.value = selectedIds.value.filter(id => id !== assetId)
-    // Refresh storage info
+    if (!await confirmDelete(1)) return
+    const { response, data } = await apiFetch(`/r2/object/${assetId}`, {
+      method: 'DELETE', headers: { 'X-Confirm-Delete': 'true' },
+    })
+    if (!response.ok || data?.ok !== true) throw new Error()
+    Toast.success('IPA 已删除')
     await load()
+  } catch {
+    Toast.error('删除失败，请重试')
   } finally {
     deletingId.value = null
   }
 }
 
-/* ── Batch delete ── */
-
 async function onBatchDelete() {
   const ids = [...selectedIds.value]
-  if (!ids.length) return
-  if (!confirm(`确认删除 ${ids.length} 个 IPA？将从 R2 永久移除。`)) return
+  if (!ids.length || mutationPending.value) return
   batchDeleting.value = true
+  let deleted = 0
   try {
-    const { data } = await apiFetch('/r2/batch', {
-      method: 'DELETE',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ assetIds: ids }),
-    })
-    const deletedSet = new Set(ids)
-    // If there were errors, keep items that failed
-    if (data?.errors?.length) {
-      const failedSet = new Set(data.errors.map(e => e.assetId))
-      assets.value = assets.value.filter(a => !deletedSet.has(a.assetId) || failedSet.has(a.assetId))
-    } else {
-      assets.value = assets.value.filter(a => !deletedSet.has(a.assetId))
+    if (!await confirmDelete(ids.length)) return
+    // Each Worker request accepts up to 50 IDs.
+    for (let offset = 0; offset < ids.length; offset += 50) {
+      const { response, data } = await apiFetch('/r2/batch', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json', 'X-Confirm-Delete': 'true' },
+        body: JSON.stringify({ assetIds: ids.slice(offset, offset + 50) }),
+      })
+      if (!response.ok || !Number.isInteger(data?.deleted)) throw new Error()
+      deleted += data.deleted
     }
-    selectedIds.value = []
-    // Refresh storage info
+    if (deleted === ids.length) Toast.success(`已删除 ${deleted} 个 IPA`)
+    else Toast.error(`已删除 ${deleted} 个 IPA，其余文件删除失败`)
+    await load()
+  } catch {
+    Toast.error(`批量删除中断，已确认删除 ${deleted} 个 IPA`)
     await load()
   } finally {
     batchDeleting.value = false
   }
 }
 
-onMounted(load)
+onActivated(load)
 </script>
 
 <style scoped>
+.retention {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-bottom: 12px;
+}
+.retention input {
+  width: 7em;
+  color: inherit;
+  background: transparent;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  padding: 4px;
+}
+.select-all {
+  flex-direction: row-reverse;
+}
+
 .page {
   display: flex;
   flex-direction: column;
@@ -384,6 +487,7 @@ onMounted(load)
   gap: 12px;
   border: 2px solid transparent;
   transition: border-color 0.15s;
+  overflow-wrap: anywhere;
 }
 .item.selected { border-color: var(--color-primary, #0a84ff); }
 .checkbox-cell {
@@ -399,7 +503,7 @@ onMounted(load)
   -webkit-tap-highlight-color: transparent;
 }
 .checkbox-cell input { width: 20px; height: 20px; accent-color: var(--color-primary, #0a84ff); }
-.info { flex: 1; min-width: 0; }
+.info { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .title { font-size: 15px; font-weight: 600; margin-bottom: 4px; }
 .meta {
   font-size: 13px;
@@ -407,8 +511,15 @@ onMounted(load)
   overflow-wrap: anywhere;
 }
 .meta-tiny { font-size: 12px; color: var(--color-text-tertiary, #aaa); margin-top: 4px; }
-.actions { display: flex; gap: 8px; flex-shrink: 0; }
+.actions { display: flex; gap: 8px; flex-wrap: wrap; }
+@media (max-width: 600px) {
+  .item { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+  .info { grid-column: 1; grid-row: 1; }
+  .checkbox-cell { grid-column: 2; grid-row: 1; }
+  .actions { grid-column: 1 / -1; }
+}
 @media (max-width: 420px) {
+  /* 窄屏下操作按钮竖排，避免挤出视口 */
   .actions { flex-direction: column; align-items: stretch; }
 }
 .btn {
@@ -433,4 +544,11 @@ onMounted(load)
 }
 .btn.delete:hover { background: #fee; color: #c00; border-color: #fbb; }
 .btn.delete:disabled { opacity: .5; cursor: wait; }
+
+@media (max-width: 480px) {
+  .item { flex-wrap: wrap; }
+  .info { flex-basis: calc(100% - 34px); }
+  .actions { margin-inline-start: auto; }
+  .actions .btn { min-height: 36px; display: inline-flex; align-items: center; }
+}
 </style>

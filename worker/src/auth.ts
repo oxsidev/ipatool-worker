@@ -1,5 +1,7 @@
 import bcrypt from 'bcryptjs'
 import type { Env, SessionData } from './types'
+import { methodNotAllowed } from './http'
+import { clientIdentity } from './ratelimit'
 
 const SESSION_COOKIE = 'sid'
 const RATELIMIT_WINDOW_SECONDS = 15 * 60
@@ -10,6 +12,7 @@ function jsonResponse(body: unknown, init: ResponseInit = {}): Response {
     ...init,
     headers: {
       'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
       ...init.headers,
     },
   })
@@ -17,11 +20,11 @@ function jsonResponse(body: unknown, init: ResponseInit = {}): Response {
 
 function sessionTtl(env: Env): number {
   const v = parseInt(env.SESSION_TTL_SECONDS || '2592000', 10)
-  return isFinite(v) && v > 0 ? v : 2592000
+  return isFinite(v) && v > 0 ? Math.max(60, v) : 2592000
 }
 
 function randomToken(): string {
-  // 64 bytes hex
+  // 64 hexadecimal characters
   const a = crypto.randomUUID().replace(/-/g, '')
   const b = crypto.randomUUID().replace(/-/g, '')
   return a + b
@@ -33,7 +36,13 @@ function parseCookie(header: string | null, name: string): string | null {
     const idx = part.indexOf('=')
     if (idx < 0) continue
     const key = part.slice(0, idx).trim()
-    if (key === name) return decodeURIComponent(part.slice(idx + 1).trim())
+    if (key === name) {
+      try {
+        return decodeURIComponent(part.slice(idx + 1).trim())
+      } catch {
+        return null
+      }
+    }
   }
   return null
 }
@@ -49,50 +58,30 @@ export async function getSession(env: Env, req: Request): Promise<SessionData | 
   if (!raw) return null
   try {
     const data = JSON.parse(raw) as SessionData
-    // Sliding window: if last seen > 5 min ago, refresh.
-    const now = Date.now()
-    if (now - data.lastSeenAt > 5 * 60 * 1000) {
-      data.lastSeenAt = now
-      await env.KV.put(`sess:${sid}`, JSON.stringify(data), {
-        expirationTtl: sessionTtl(env),
-      })
-    }
+    // The browser cookie has a fixed lifetime. A read must not rewrite a
+    // session concurrently deleted by logout.
+    if (!data || data.username !== env.USERNAME || !Number.isFinite(data.createdAt) ||
+      Date.now() - data.createdAt >= sessionTtl(env) * 1000) return null
     return data
   } catch {
     return null
   }
 }
 
-export async function requireSession(env: Env, req: Request): Promise<SessionData | Response> {
-  const session = await getSession(env, req)
-  if (!session) {
-    return jsonResponse({ error: 'unauthorized' }, { status: 401 })
-  }
-  // Same-origin enforcement on state-changing methods. SameSite=Lax already
-  // limits cross-site form posts, but also reject cross-origin XHR/fetch.
-  if (req.method !== 'GET' && req.method !== 'HEAD') {
-    const origin = req.headers.get('origin')
-    if (origin) {
-      try {
-        const o = new URL(origin)
-        const target = new URL(req.url)
-        if (o.host !== target.host) {
-          return jsonResponse({ error: 'cross-origin denied' }, { status: 403 })
-        }
-      } catch {
-        return jsonResponse({ error: 'invalid origin' }, { status: 400 })
-      }
-    }
-  }
-  return session
+function checkOrigin(req: Request): Response | null {
+  const origin = req.headers.get('origin')
+  if (!origin) return null
+  return origin === new URL(req.url).origin
+    ? null
+    : jsonResponse({ error: 'cross-origin denied' }, { status: 403 })
 }
 
-function clientIp(req: Request): string {
-  const cf = req.headers.get('cf-connecting-ip')
-  if (cf) return cf
-  const fwd = req.headers.get('x-forwarded-for')
-  if (fwd) return fwd.split(',')[0]!.trim()
-  return 'unknown'
+export async function requireSession(env: Env, req: Request): Promise<SessionData | Response> {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    const denied = checkOrigin(req)
+    if (denied) return denied
+  }
+  return (await getSession(env, req)) ?? jsonResponse({ error: 'unauthorized' }, { status: 401 })
 }
 
 async function checkRateLimit(env: Env, ip: string): Promise<{ allowed: boolean; retryAfter: number }> {
@@ -102,13 +91,14 @@ async function checkRateLimit(env: Env, ip: string): Promise<{ allowed: boolean;
   let entries: number[] = []
   if (raw) {
     try {
-      entries = JSON.parse(raw) as number[]
+      const parsed: unknown = JSON.parse(raw)
+      if (Array.isArray(parsed)) entries = parsed.filter(Number.isFinite)
     } catch {
       entries = []
     }
   }
   // Drop entries outside the rolling window.
-  entries = entries.filter((t) => now - t < RATELIMIT_WINDOW_SECONDS)
+  entries = entries.filter((t) => t <= now && now - t < RATELIMIT_WINDOW_SECONDS).sort((a, b) => a - b)
   if (entries.length >= RATELIMIT_MAX) {
     const oldest = entries[0]!
     const retryAfter = RATELIMIT_WINDOW_SECONDS - (now - oldest)
@@ -122,30 +112,19 @@ async function checkRateLimit(env: Env, ip: string): Promise<{ allowed: boolean;
 }
 
 export async function handleLogin(req: Request, env: Env): Promise<Response> {
-  if (req.method !== 'POST') {
-    return jsonResponse({ error: 'method not allowed' }, { status: 405 })
-  }
-  const ip = clientIp(req)
-  const rl = await checkRateLimit(env, ip)
-  if (!rl.allowed) {
-    return jsonResponse(
-      { error: 'rate limited', retryAfter: rl.retryAfter },
-      {
-        status: 429,
-        headers: { 'retry-after': String(rl.retryAfter) },
-      }
-    )
-  }
+  if (req.method !== 'POST') return methodNotAllowed('POST')
+  const denied = checkOrigin(req)
+  if (denied) return denied
 
-  let body: { username?: string; password?: string }
+  let body: { username?: unknown; password?: unknown } | null
   try {
-    body = (await req.json()) as { username?: string; password?: string }
+    body = await req.json()
   } catch {
     return jsonResponse({ error: 'invalid json' }, { status: 400 })
   }
 
-  const username = (body.username || '').trim()
-  const password = body.password || ''
+  const username = typeof body?.username === 'string' ? body.username.trim() : ''
+  const password = typeof body?.password === 'string' ? body.password : ''
   if (!username || !password) {
     return jsonResponse({ error: 'missing credentials' }, { status: 400 })
   }
@@ -153,6 +132,13 @@ export async function handleLogin(req: Request, env: Env): Promise<Response> {
     return jsonResponse(
       { error: 'server not configured: PASSWORD_BCRYPT secret missing' },
       { status: 500 }
+    )
+  }
+  const rl = await checkRateLimit(env, clientIdentity(req))
+  if (!rl.allowed) {
+    return jsonResponse(
+      { error: 'rate limited', retryAfter: rl.retryAfter },
+      { status: 429, headers: { 'retry-after': String(rl.retryAfter) } },
     )
   }
   if (username !== env.USERNAME) {
@@ -194,9 +180,9 @@ export async function handleLogin(req: Request, env: Env): Promise<Response> {
 }
 
 export async function handleLogout(req: Request, env: Env): Promise<Response> {
-  if (req.method !== 'POST') {
-    return jsonResponse({ error: 'method not allowed' }, { status: 405 })
-  }
+  if (req.method !== 'POST') return methodNotAllowed('POST')
+  const denied = checkOrigin(req)
+  if (denied) return denied
   const sid = getSessionId(req)
   if (sid) {
     await env.KV.delete(`sess:${sid}`)
@@ -213,7 +199,11 @@ export async function handleLogout(req: Request, env: Env): Promise<Response> {
 }
 
 export async function handleWhoami(req: Request, env: Env): Promise<Response> {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return methodNotAllowed('GET, HEAD')
   const session = await getSession(env, req)
+  if (req.method === 'HEAD') {
+    return new Response(null, { status: session ? 200 : 401, headers: { 'cache-control': 'no-store' } })
+  }
   if (!session) {
     return jsonResponse({ authenticated: false }, { status: 401 })
   }

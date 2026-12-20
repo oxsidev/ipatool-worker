@@ -10,11 +10,15 @@
     </div>
 
     <div
-      v-if="authState === 'loading'"
-      class="flex flex-1 items-center justify-center overflow-hidden"
+      v-if="authState === 'loading' || authState === 'error'"
+      class="flex h-full items-center justify-center overflow-hidden"
     >
       <div class="text-label text-txt-secondary dark:text-txt-dark-secondary">
-        加载中...
+        <template v-if="authState === 'loading'">正在检查管理员会话…</template>
+        <template v-else>
+          <p role="alert">无法检查管理员会话</p>
+          <MobileButton @click="checkAuth">重试</MobileButton>
+        </template>
       </div>
     </div>
 
@@ -27,6 +31,7 @@
     <template v-else>
       <div class="app-view mx-auto w-full max-w-[960px] overflow-hidden">
         <Shell
+          :logging-out="loggingOut"
           @logout="handleLogout"
         />
       </div>
@@ -37,6 +42,9 @@
 <script setup>
 import { defineAsyncComponent, onMounted, onUnmounted, ref } from 'vue'
 
+import MobileButton from './components/MobileButton.vue'
+import { Confirm } from './components/MobileConfirm.vue'
+import { Toast } from './components/MobileToast.vue'
 import { useDark } from './composables/useDark'
 import OfflineBanner from './components/OfflineBanner.vue'
 import { useAppStore } from './stores/app'
@@ -51,6 +59,7 @@ const { isDark } = useDark()
 const appStore = useAppStore()
 
 const authState = ref('loading')
+const loggingOut = ref(false)
 
 useKeyboardAware()
 
@@ -67,41 +76,44 @@ const unlockRootViewport = () => {
 }
 
 async function checkAuth() {
-  const ok = await appStore.checkAuth()
-  authState.value = ok ? 'authenticated' : 'unauthenticated'
-}
-
-async function onLoginSuccess() {
-  const ok = await appStore.checkAuth()
-  authState.value = ok ? 'authenticated' : 'unauthenticated'
-}
-
-async function handleLogout(options = {}) {
+  authState.value = 'loading'
   try {
-    const shouldConfirm = options?.confirm !== false
-    if (shouldConfirm) {
-      const { Confirm } = await import('./components/MobileConfirm.vue')
-      const ok = await Confirm.show({
-        title: '退出确认',
-        message: '确定要退出登录吗？',
-        confirmText: '退出',
-        cancelText: '取消',
-        type: 'danger',
-      })
-      if (!ok) return
-    }
-
-    if (options?.performLogout !== false) {
-      await appStore.logoutAdmin()
-    }
-
-    authState.value = 'unauthenticated'
-    if (options?.toast !== false) {
-      const { Toast } = await import('./components/MobileToast.vue')
-      Toast.success('已退出登录')
-    }
+    authState.value = await appStore.checkAuth() ? 'authenticated' : 'unauthenticated'
   } catch {
-    // user canceled
+    authState.value = 'error'
+  }
+}
+
+function onLoginSuccess() {
+  authState.value = 'authenticated'
+}
+
+function onSessionExpired() {
+  if (authState.value !== 'authenticated' || loggingOut.value) return
+  appStore.setAuthUser(null)
+  authState.value = 'unauthenticated'
+  Toast.error('管理员会话已过期，请重新登录')
+}
+
+async function handleLogout() {
+  if (loggingOut.value) return
+  loggingOut.value = true
+  try {
+    const ok = await Confirm.show({
+      title: '退出确认',
+      message: '确定要退出登录吗？',
+      confirmText: '退出',
+      cancelText: '取消',
+      type: 'danger',
+    })
+    if (!ok) return
+    await appStore.logoutAdmin()
+    authState.value = 'unauthenticated'
+    Toast.success('已退出登录')
+  } catch {
+    Toast.error('退出失败，请重试')
+  } finally {
+    loggingOut.value = false
   }
 }
 
@@ -111,10 +123,12 @@ onMounted(() => {
     applyAccentColor(savedAccentColor)
   }
   lockRootViewport()
+  window.addEventListener('admin-session-expired', onSessionExpired)
   checkAuth()
 })
 
 onUnmounted(() => {
+  window.removeEventListener('admin-session-expired', onSessionExpired)
   unlockRootViewport()
 })
 </script>

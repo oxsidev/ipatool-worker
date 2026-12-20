@@ -107,13 +107,14 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, nextTick } from 'vue'
+import { ref, computed, watch } from 'vue'
 import MobileInput from './MobileInput.vue'
 
 const props = defineProps({
   app: { type: Object, default: null },
   accountEmail: { type: String, default: '' },
   accountRegion: { type: String, default: '' },
+  presetVersionId: { type: String, default: '' },
 })
 
 const emit = defineEmits(['version-change'])
@@ -224,17 +225,16 @@ function toggleManual() {
 // ── Watchers ───────────────────────────────────────────
 
 // When app changes, reset state and fetch
-watch(() => props.app, (newApp) => {
+watch(() => [props.app, props.presetVersionId], ([newApp, preset]) => {
   selectedId.value = ''
-  showManual.value = false
-  manualId.value = ''
+  showManual.value = Boolean(preset)
+  manualId.value = preset
   loadError.value = ''
   rawVersions.value = []
 
   if (newApp) {
     fetchVersionInfo()
-    // Emit '' (latest) as default selection
-    nextTick(() => emit('version-change', ''))
+    emit('version-change', preset)
   }
 }, { immediate: true })
 
@@ -377,6 +377,8 @@ watch(manualId, (v) => {
 
 /* ── Radio Circle ─────────────────────────────────── */
 .vs-radio-circle {
+  order: 1;
+  margin-inline-start: auto;
   flex-shrink: 0;
   width: 20px;
   height: 20px;

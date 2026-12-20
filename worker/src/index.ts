@@ -14,9 +14,12 @@ import {
   handleListAssets,
   handleDeleteAsset,
   handleBatchDelete,
+  handleAssetRetention,
+  handleAssetExport,
 } from './r2'
 import { handleManifest, handleDownload, handleInstallPage } from './install'
 import { runScheduledCleanup } from './cleanup'
+import { handleRetentionPolicy } from './retention'
 import {
   applyInstallPageHeaders,
   applySecurityHeaders,
@@ -45,8 +48,8 @@ export default {
     }
   },
 
-  async scheduled(_event: ScheduledEvent, env: Env, _ctx: ExecutionContext): Promise<void> {
-    await runScheduledCleanup(env)
+  async scheduled(event: ScheduledEvent, env: Env, _ctx: ExecutionContext): Promise<void> {
+    await runScheduledCleanup(env, new Date(event.scheduledTime))
   },
 }
 
@@ -143,6 +146,18 @@ async function route(
     if (session instanceof Response) return session
     return handleListAssets(request, env)
   }
+  const assetAction = path.match(/^\/r2\/(keep|export)\/([A-Za-z0-9_-]{1,64})$/)
+  if (path === '/r2/retention' || assetAction) {
+    const session = await requireSession(env, request)
+    if (session instanceof Response) return session
+    if (!assetAction) return handleRetentionPolicy(request, env)
+    const [, action, assetId] = assetAction
+    const method = action === 'keep' ? 'PUT' : 'GET'
+    if (request.method !== method) return methodNotAllowed(method)
+    return action === 'keep'
+      ? handleAssetRetention(request, env, assetId!)
+      : handleAssetExport(request, env, assetId!)
+  }
   const deleteMatch = path.match(/^\/r2\/object\/([^/]+)$/)
   if (deleteMatch) {
     if (request.method !== 'DELETE') return methodNotAllowed('DELETE')
@@ -171,7 +186,7 @@ async function route(
   }
   const installMatch = path.match(/^\/i\/([^/]+)$/)
   if (installMatch) {
-    if (request.method !== 'GET') return methodNotAllowed(MAX_METHODS)
+    if (request.method !== 'GET' && request.method !== 'HEAD') return methodNotAllowed(MAX_METHODS)
     return handleInstallPage(request, env, url, installMatch[1]!)
   }
 

@@ -27,9 +27,9 @@
             v-for="mode in darkModes"
             :key="mode.value"
             :class="['ap-option', { 'ap-option--selected': darkMode === mode.value }]"
+            :aria-pressed="darkMode === mode.value"
             @click="setDarkMode(mode.value)"
           >
-            <div :class="['ap-radio', { 'ap-radio--selected': darkMode === mode.value }]" />
             <div class="ap-option__info">
               <div class="ap-option__label">
                 {{ mode.label }}
@@ -38,6 +38,7 @@
                 {{ mode.desc }}
               </div>
             </div>
+            <div :class="['ap-radio', { 'ap-radio--selected': darkMode === mode.value }]" />
           </button>
         </div>
       </div>
@@ -51,6 +52,7 @@
             v-for="color in accentColors"
             :key="color.value"
             :aria-label="color.label"
+            :aria-pressed="accentColor === color.value"
             :class="['color-swatch', { 'color-swatch--active': accentColor === color.value }]"
             :style="{ background: color.value }"
             @click="setAccentColor(color.value)"
@@ -309,6 +311,8 @@ function setAccentColor(color) {
 }
 
 .ap-option__info {
+  flex: 1;
+  text-align: left;
   display: flex;
   flex-direction: column;
   gap: 2px;
