@@ -25,8 +25,10 @@ function makeEnv(): Env {
     USERNAME: 'owner',
     PASSWORD_BCRYPT: 'x',
     SESSION_TTL_SECONDS: '3600',
+    // Mirrors wrangler.toml: s.mzstatic.com is deliberately absent, and the
+    // handshake must not depend on it being present.
     APPLE_HOST_ALLOWLIST:
-      '*.itunes.apple.com,*.apple.com,*.mzstatic.com,*.phobos.apple.com,init.itunes.apple.com',
+      '*.itunes.apple.com,*.apple.com,*.apple-cloudkit.com,*.phobos.apple.com,init-p01st.push.apple.com',
   }
 }
 
@@ -261,5 +263,104 @@ describe('/apple/proxy with sapSignature', () => {
     expect(body.error).toBe('sap unavailable')
     expect(body.signature).toBeUndefined()
     expect(forwarded).toHaveLength(0)
+  })
+})
+
+// Regression: the handshake must not be gated on APPLE_HOST_ALLOWLIST.
+// Production runs with s.mzstatic.com absent from that list; the handshake used
+// to abort there with step=request before any request left the Worker.
+describe('SAP handshake host policy', () => {
+  it('requests Apple setup even though the allowlist omits s.mzstatic.com', async () => {
+    const env = makeEnv()
+    expect(env.APPLE_HOST_ALLOWLIST).not.toContain('mzstatic')
+    const calls = stubAppleSetup(fixture.cases[0]!.reply)
+    await handleSap(post('/apple/sap', { action: 'handshake' }), env, SID)
+    // Both endpoints were reached. The synthetic reply cannot complete a real
+    // handshake, so a later parse failure is expected; only the step matters.
+    expect(calls.map((c) => c.url)).toEqual([SETUP_CERT_URL, SETUP_URL])
+    const body = (await (
+      await handleSap(post('/apple/sap', { action: 'handshake' }), env, SID)
+    ).json()) as Record<string, unknown>
+    expect(body.step).not.toBe('request')
+  })
+
+  it('treats a host as allowed only when it is one of the setup constants', async () => {
+    // The old gate rejected s.mzstatic.com under production's allowlist.
+    const { isSetupHostAllowed } = await import('../src/sap/setup')
+    expect(isSetupHostAllowed('s.mzstatic.com')).toBe(true)
+    expect(isSetupHostAllowed('fpinit.itunes.apple.com')).toBe(true)
+    expect(isSetupHostAllowed('evil.example')).toBe(false)
+    expect(isSetupHostAllowed('s.mzstatic.com.evil.example')).toBe(false)
+    expect(isSetupHostAllowed('itunes.apple.com')).toBe(false)
+  })
+})
+
+// Regression: failures must say which phase, which HTTP status and which
+// exception type, so the next report is diagnosable without a special build.
+describe('SAP failure classification', () => {
+  it('reports the HTTP status of a failing certificate step', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('forbidden', { status: 403 }))
+    )
+    const res = await handleSap(post('/apple/sap', { action: 'handshake' }), makeEnv(), SID)
+    const body = (await res.json()) as Record<string, unknown>
+    expect(body).toMatchObject({ step: 'certificate', cause: 'http-403' })
+    expect(String(body.message)).toContain('HTTP 403')
+  })
+
+  it('separates a network failure from a timeout', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new TypeError('network connection lost')
+      })
+    )
+    const network = (await (
+      await handleSap(post('/apple/sap', { action: 'handshake' }), makeEnv(), SID)
+    ).json()) as Record<string, unknown>
+    expect(network).toMatchObject({ step: 'certificate', cause: 'network' })
+    expect(network.causeDetail).toBe('TypeError')
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        const err = new Error('The operation was aborted')
+        err.name = 'AbortError'
+        throw err
+      })
+    )
+    const timeout = (await (
+      await handleSap(post('/apple/sap', { action: 'handshake' }), makeEnv(), SID)
+    ).json()) as Record<string, unknown>
+    expect(timeout).toMatchObject({ step: 'certificate', cause: 'timeout' })
+  })
+
+  it('marks an unparsable setup reply', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input) === SETUP_CERT_URL) {
+          return new Response(plistWithData('sign-sap-setup-cert', unhex(fixture.certificate)))
+        }
+        return new Response('<plist><dict><key>other</key><string>x</string></dict></plist>')
+      })
+    )
+    const body = (await (
+      await handleSap(post('/apple/sap', { action: 'handshake' }), makeEnv(), SID)
+    ).json()) as Record<string, unknown>
+    expect(body).toMatchObject({ step: 'setup', cause: 'unparsable-response' })
+  })
+
+  it('never returns a signature or credentials on failure', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('nope', { status: 500 }))
+    )
+    const text = await (
+      await handleSap(post('/apple/sap', { action: 'handshake' }), makeEnv(), SID)
+    ).text()
+    expect(text).not.toContain('signature')
+    expect(text.toLowerCase()).not.toContain('password')
   })
 })

@@ -20,10 +20,11 @@
 import { Handshake, SapSigner } from './handshake'
 import { loadTables } from './tables'
 import type { Env } from '../types'
-import { compileHostAllowlist, isHostAllowed } from '../wisp-allowlist'
 
 const SETUP_CERT_URL = 'https://s.mzstatic.com/sap/setupCert.plist'
 const SETUP_URL = 'https://fpinit.itunes.apple.com/v1/signSapSetup/legacy'
+/** Hosts the handshake is allowed to talk to (see assertAppleHost). */
+const SAP_SETUP_HOSTS = new Set(['s.mzstatic.com', 'fpinit.itunes.apple.com'])
 const MAX_SETUP_BODY = 2 * 1024 * 1024
 const MAX_SIGN_BODY = 256 * 1024
 const SETUP_ATTEMPTS = 3
@@ -56,17 +57,28 @@ function jsonResponse(body: unknown, init: ResponseInit = {}): Response {
 export class SapSetupError extends Error {
   constructor(
     readonly step: string,
-    message: string
+    message: string,
+    /** Machine-readable cause for logs and the client, e.g. `http-500`. */
+    readonly causeCode?: string,
+    readonly causeDetail?: string
   ) {
     super(message)
     this.name = 'SapSetupError'
   }
 }
 
+/** Short, non-sensitive description of a thrown value for logs. */
+function causeOf(err: unknown): string {
+  if (!(err instanceof Error)) return typeof err
+  const code = (err as Error & { code?: string }).code
+  if (code) return `${err.name}:${code}`
+  return err.name
+}
+
 function describe(err: unknown, step: string): SapSetupError {
   if (err instanceof SapSetupError) return err
   const message = err instanceof Error ? err.message : String(err)
-  return new SapSetupError(step, message)
+  return new SapSetupError(step, message, 'unexpected', causeOf(err))
 }
 
 function userAgent(env: Env): string {
@@ -111,10 +123,19 @@ function plistWithBuffer(payload: Uint8Array): string {
   ].join('\n')
 }
 
-function assertAppleHost(url: string, env: Env): URL {
+// The two setup endpoints are fixed constants, not caller input, so they do not
+// have to pass APPLE_HOST_ALLOWLIST. That allowlist configures the Wisp tunnel
+// and the browser proxy allow-list; s.mzstatic.com is deliberately not in it
+// (no Apple *resource* lives there), and routing the handshake through it made
+// every login fail with `step=request` before a single request left the Worker.
+export function isSetupHostAllowed(host: string): boolean {
+  return SAP_SETUP_HOSTS.has(host)
+}
+
+function assertAppleHost(url: string): URL {
   const parsed = new URL(url)
   if (parsed.protocol !== 'https:') throw new SapSetupError('request', 'SAP setup requires https')
-  if (!isHostAllowed(parsed.hostname, compileHostAllowlist(env))) {
+  if (!isSetupHostAllowed(parsed.hostname)) {
     throw new SapSetupError('request', `SAP setup host not allowed: ${parsed.hostname}`)
   }
   return parsed
@@ -139,13 +160,19 @@ async function fetchWithTimeout(
     } catch (err) {
       if (attempt === SETUP_ATTEMPTS) {
         const message = err instanceof Error ? err.message : String(err)
-        throw new SapSetupError(step, `SAP setup request failed: ${message}`)
+        const timedOut = (err as Error & { name?: string })?.name === 'AbortError'
+        throw new SapSetupError(
+          step,
+          `SAP setup request failed: ${message}`,
+          timedOut ? 'timeout' : 'network',
+          causeOf(err)
+        )
       }
     } finally {
       clearTimeout(timer)
     }
   }
-  throw new SapSetupError(step, 'SAP setup request failed')
+  throw new SapSetupError(step, 'SAP setup request failed', 'network')
 }
 
 async function exchange(
@@ -155,7 +182,7 @@ async function exchange(
   payload: Uint8Array | null,
   step: string
 ): Promise<Uint8Array> {
-  const target = assertAppleHost(url, env)
+  const target = assertAppleHost(url)
   const headers: Record<string, string> = {
     'User-Agent': userAgent(env),
     'Content-Type': 'application/x-apple-plist',
@@ -169,12 +196,20 @@ async function exchange(
   )
   if (response.status !== 200) {
     await response.body?.cancel()
-    throw new SapSetupError(step, `SAP setup failed (HTTP ${response.status})`)
+    throw new SapSetupError(
+      step,
+      `SAP setup failed (HTTP ${response.status})`,
+      `http-${response.status}`
+    )
   }
   const text = await response.text()
-  if (text.length > MAX_SETUP_BODY) throw new SapSetupError(step, 'SAP setup response too large')
+  if (text.length > MAX_SETUP_BODY) {
+    throw new SapSetupError(step, 'SAP setup response too large', 'oversized')
+  }
   const body = plistData(text, key)
-  if (!body) throw new SapSetupError(step, 'Invalid SAP setup service response')
+  if (!body) {
+    throw new SapSetupError(step, 'Invalid SAP setup service response', 'unparsable-response')
+  }
   return body
 }
 
@@ -337,9 +372,19 @@ export async function handleSap(request: Request, env: Env, sessionId: string): 
 }
 
 function sapError(failure: SapSetupError): Record<string, unknown> {
+  // Keep one structured line in Worker logs: the next report can quote the step
+  // and the classifier even if the UI message was truncated. No credentials or
+  // request bodies are logged.
+  console.warn(
+    `sap ${failure.step} failed: cause=${failure.causeCode || 'unknown'} detail=${failure.causeDetail || '-'} message=${failure.message}`
+  )
   return {
     error: 'sap unavailable',
     step: failure.step,
+    // `cause` is a short classifier (`http-403`, `timeout`, `network`); the
+    // message never contains credentials or request bodies.
+    cause: failure.causeCode,
+    causeDetail: failure.causeDetail,
     message: failure.message,
     // Lets the client show an actionable message instead of a generic 403.
     hint:
