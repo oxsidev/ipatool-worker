@@ -32,7 +32,6 @@ async function getWasm() {
 
 const CDN_CHUNK_SIZE = 8 * 1024 * 1024 // 8 MB
 const CDN_RANGE_ATTEMPTS = 3
-const APPLE_ATTEMPTS = 3
 
 function getHeader(headers, name) {
   return headers.get(name) || headers.get(name.toLowerCase()) || headers.get(name.toUpperCase())
@@ -197,6 +196,7 @@ export async function runPipeline({
   onStage,
   savedAuth,
   onAuthUpdated,
+  login,
 }) {
   const stage = (s, p, m) => onStage && onStage({ stage: s, progress: p, message: m })
 
@@ -208,13 +208,12 @@ export async function runPipeline({
   let licenseDone = false
 
   async function authenticate(code) {
-    // Apple 5xx / network failures are retried here (bounded); credential
-    // rejections are not, because replaying them cannot succeed.
-    const auth = await withRetry(() => store.authenticate(email, applePassword, code), {
-      attempts: APPLE_ATTEMPTS,
-      baseDelayMs: 800,
-      shouldRetry: (err) => isRetryableError(err) || isRetryableStatus(err?.status || 0),
-    })
+    // Transient Apple failures are retried once in retryAppleLogin
+    // (appleLoginRetry.js): bounded backoff, cancellable, and credential /
+    // MFA / locked failures stop immediately because replaying cannot succeed.
+    // Do not wrap this in withRetry as well or the two policies multiply.
+    const auth = await store.authenticate(email, applePassword, code, login)
+    login?.signal?.throwIfAborted()
     if (auth._state !== 'success' || !auth.dsPersonId || !auth.passwordToken) {
       throw new PipelineError(
         'authorize',
