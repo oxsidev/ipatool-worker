@@ -7,6 +7,22 @@
 
 import { buildPlist, parsePlist } from './plist.js'
 
+import { reliableRequest, RequestError, responseError } from './requestReliability.js'
+import { appleRetryFeedback } from './requestFeedback.js'
+
+async function appleRequest(operation, replaySafe) {
+  const feedback = appleRetryFeedback()
+  try {
+    return await reliableRequest(operation, {
+      replaySafe,
+      attemptTimeout: replaySafe ? undefined : 75_000,
+      onRetry: feedback.onRetry,
+    })
+  } finally {
+    feedback.clear()
+  }
+}
+
 const USER_AGENT = 'Configurator/2.17 (Macintosh; OS X 15.2; 24C5089c) AppleWebKit/0620.1.16.11.6'
 
 const STOREFRONT_REGIONS = {
@@ -39,42 +55,49 @@ function base64ToBytes(b64) {
 // The Worker signs the exact body it forwards, so `sapSignature` is a request
 // to sign — never a signature computed here.
 async function proxyFetch({ url, method = 'GET', headers = {}, bodyBytes, sapSignature = false }) {
-  const resp = await fetch('/apple/proxy', {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      url,
-      method,
-      headers,
-      body: bodyBytes ? bytesToBase64(bodyBytes) : undefined,
-      sapSignature: sapSignature || undefined,
-    }),
-  })
-  if (!resp.ok) {
-    const txt = await resp.text().catch(() => '')
-    let detail
-    try {
-      detail = JSON.parse(txt)
-    } catch {
-      detail = null
+  const replaySafe = method === 'GET' || method === 'HEAD'
+  return appleRequest(async (signal) => {
+    const resp = await fetch('/apple/proxy', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url,
+        method,
+        headers,
+        body: bodyBytes ? bytesToBase64(bodyBytes) : undefined,
+        sapSignature: sapSignature || undefined,
+      }),
+      signal,
+    })
+    if (!resp.ok) {
+      const detail = resp.status === 502 ? await resp.json().catch(() => null) : null
+      if (detail?.error === 'sap unavailable') {
+        const err = new RequestError('upstream', 502)
+        err.message = sapHint(detail)
+        err.sap = true
+        throw err
+      }
+      throw responseError(resp, detail?.code)
     }
-    const err = new Error(
-      detail?.error === 'sap unavailable'
-        ? `Apple 登录签名失败（${detail.step || 'sign'}）：${sapHint(detail)}`
-        : `apple proxy ${resp.status}: ${txt}`
-    )
-    err.status = resp.status
-    err.sap = detail?.error === 'sap unavailable' ? detail : undefined
-    throw err
-  }
-  const json = await resp.json()
-  return {
-    status: json.status,
-    headers: json.headers || {},
-    body: json.body ? base64ToBytes(json.body) : new Uint8Array(),
-    finalUrl: json.finalUrl,
-  }
+    const json = await resp.json()
+    const result = {
+      status: json.status,
+      headers: json.headers || {},
+      finalUrl: json.finalUrl,
+    }
+    if (replaySafe && result.status === 429) throw upstreamError(result)
+    return {
+      ...result,
+      body: json.body ? base64ToBytes(json.body) : new Uint8Array(),
+    }
+  }, replaySafe)
+}
+
+function upstreamError({ status, headers }) {
+  if (status === 429) return new RequestError('rate_limit', status, headers['retry-after'])
+  const code = status === 401 || status === 403 ? 'auth' : status >= 500 ? 'upstream' : 'unknown'
+  return new RequestError(code, status)
 }
 
 function utf8(bytes) {
@@ -151,7 +174,8 @@ export class Store {
     try {
       endpoint = await this._resolveAuthEndpoint()
     } catch (e) {
-      console.warn('bag resolve failed, falling back:', e)
+      if (e instanceof RequestError && ['rate_limit', 'timeout'].includes(e.code)) throw e
+      console.warn('Apple endpoint discovery failed, using fallback')
       endpoint = fallback
     }
     let url = ensureGuidQuery(endpoint, this.guid)
@@ -219,13 +243,15 @@ export class Store {
       let result
       try {
         result = parsePlist(utf8(r.body))
-      } catch (e) {
+      } catch {
+        if (r.status >= 400) throw upstreamError(r)
         return {
           _state: 'failure',
           failureType: 'ParseError',
           customerMessage: '无法解析 Apple 的响应，请稍后重试',
         }
       }
+      if (r.status >= 400 && !result?.failureType && !result?.customerMessage) throw upstreamError(r)
       if (inferredRegion) result.region = inferredRegion
 
       const failureType = result?.failureType || ''
@@ -242,6 +268,7 @@ export class Store {
     const out = { ...lastResult }
     const success = lastResult.dsPersonId || lastResult.passwordToken
     if (success) {
+      delete out.customerMessage
       out._state = 'success'
       const ai = lastResult.accountInfo || {}
       const addr = ai.address || {}
@@ -252,6 +279,11 @@ export class Store {
       if (region) out.region = region
       else if (inferredRegion) out.region = inferredRegion
     } else {
+      const message = lastResult.customerMessage
+      out.customerMessage = typeof message === 'string' &&
+        ['验证码', 'verification', 'two-factor', 'two step'].some(term => message.includes(term))
+        ? 'Apple 账号需要验证码'
+        : 'Apple 登录失败，请检查账号和登录状态'
       out._state = 'failure'
     }
     return out
@@ -291,10 +323,7 @@ export class Store {
       headers,
       bodyBytes: new TextEncoder().encode(bodyXml),
     })
-    let result = {}
-    try {
-      result = parsePlist(utf8(r.body))
-    } catch {}
+    const result = parseAppleResult(r)
     const failureType = result?.failureType || ''
     result._state = failureType ? 'failure' : 'success'
     return result
@@ -325,10 +354,7 @@ export class Store {
       headers,
       bodyBytes: new TextEncoder().encode(bodyXml),
     })
-    let result = {}
-    try {
-      result = parsePlist(utf8(r.body))
-    } catch {}
+    const result = parseAppleResult(r)
     const failureType = result?.failureType || ''
     const songList = Array.isArray(result?.songList) ? result.songList : []
     result._state = failureType || songList.length === 0 ? 'failure' : 'success'
@@ -336,11 +362,33 @@ export class Store {
   }
 }
 
+function parseAppleResult(response) {
+  let result
+  try {
+    result = parsePlist(utf8(response.body))
+  } catch {
+    // The parser error can contain Apple response data.
+  }
+  if (response.status >= 400 && !result?.failureType) throw upstreamError(response)
+  if (result && typeof result === 'object' && !Array.isArray(result) && Object.keys(result).length) return result
+  throw new RequestError('unknown')
+}
+
 // iTunes Search API - public, doesn't need auth, returns JSON. CORS-friendly.
 export async function searchApps(term, country = 'US', limit = 25) {
   const url = `https://itunes.apple.com/search?media=software&country=${encodeURIComponent(country)}&limit=${limit}&term=${encodeURIComponent(term)}`
-  const resp = await fetch(url, { mode: 'cors' })
-  if (!resp.ok) throw new Error(`search failed: ${resp.status}`)
-  const json = await resp.json()
-  return json.results || []
+  return fetchCatalog(url)
+}
+
+export function lookupApp(id, country) {
+  return fetchCatalog(`https://itunes.apple.com/lookup?id=${encodeURIComponent(id)}&country=${encodeURIComponent(country)}`)
+}
+
+function fetchCatalog(url) {
+  return appleRequest(async (signal) => {
+    const resp = await fetch(url, { mode: 'cors', signal })
+    if (!resp.ok) throw responseError(resp)
+    const json = await resp.json()
+    return json.results || []
+  }, true)
 }

@@ -354,3 +354,21 @@
 .dark input[type="radio"] {
   color-scheme: dark;
 }
+
+.request-notice {
+  position: fixed;
+  inset-inline: 1rem;
+  bottom: 1rem;
+  z-index: 10000;
+  max-width: 32rem;
+  margin-inline: auto;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--slate-7);
+  border-radius: 0.5rem;
+  background: var(--slate-2);
+  color: var(--slate-12);
+}
+
+#request-alert {
+  bottom: 4.5rem;
+}

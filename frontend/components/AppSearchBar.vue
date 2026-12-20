@@ -14,6 +14,12 @@
         <Search class="search-input__icon" />
       </template>
     </MobileInput>
+    <p
+      v-if="searchError"
+      role="alert"
+    >
+      {{ searchError }}
+    </p>
 
     <!-- App ID hint -->
     <div
@@ -27,7 +33,7 @@
 
 <script setup>
 import { ref, computed, watch } from 'vue'
-import { searchApps } from '../utils/appleApi.js'
+import { lookupApp, searchApps } from '../utils/appleApi.js'
 import MobileInput from './MobileInput.vue'
 import { Search } from './icons.js'
 
@@ -41,6 +47,7 @@ const emit = defineEmits(['results-change', 'searching-change', 'app-selected', 
 const query = ref('')
 const results = ref([])
 const searching = ref(false)
+const searchError = ref('')
 const searched = ref(false)
 const selectedTrackId = ref(null)
 
@@ -74,21 +81,20 @@ async function onSearch() {
   const term = query.value.trim()
   if (!term) return
   searching.value = true
+  searchError.value = ''
   searched.value = false
   results.value = []
   selectedTrackId.value = null
   try {
     if (isAppIdQuery.value) {
-      const resp = await fetch(`https://itunes.apple.com/lookup?id=${term}&country=${props.accountRegion}`)
-      const json = await resp.json()
-      results.value = json.results || []
+      results.value = await lookupApp(term, props.accountRegion)
     } else {
       results.value = await searchApps(term, props.accountRegion, 12)
     }
     searched.value = true
     emit('results-change', results.value)
   } catch (e) {
-    console.error('Search failed:', e)
+    searchError.value = e.message || 'Apple 搜索失败，请稍后重试'
     results.value = []
     searched.value = true
     emit('results-change', [])

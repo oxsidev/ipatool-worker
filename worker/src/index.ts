@@ -1,3 +1,4 @@
+import { errorResponse } from './errors'
 import { handleWebDav } from './webdav'
 import { getSessionId, handleLogin, handleLogout, handleWhoami, requireSession } from './auth'
 import { handleWisp } from './wisp'
@@ -82,12 +83,9 @@ export default {
     try {
       const resp = await route(request, env, ctx, url, path)
       return applySecurityHeaders(resp)
-    } catch (err) {
-      console.error('unhandled error:', err)
-      return new Response(
-        JSON.stringify({ error: 'internal server error', message: (err as Error).message }),
-        { status: 500, headers: { 'content-type': 'application/json' } }
-      )
+    } catch {
+      console.error('Unhandled Worker request error')
+      return applySecurityHeaders(errorResponse('unknown'))
     }
   },
 
