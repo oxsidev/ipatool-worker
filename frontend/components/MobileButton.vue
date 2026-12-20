@@ -89,6 +89,9 @@ const handleClick = (e) => {
   align-items: center;
   justify-content: center;
   gap: 8px;
+  /* 长文案在窄屏换行而不是撑破容器 */
+  text-align: center;
+  white-space: normal;
   border: 1px solid var(--color-border-default, #ebebeb);
   border-radius: var(--radius-xl, 12px);
   font-family: var(--font-body);
@@ -101,10 +104,10 @@ const handleClick = (e) => {
   overflow: hidden;
 }
 
-/* 尺寸变体 */
+/* 尺寸变体。small 也保持 44px 触控高度（iOS HIG），只收窄内边距与字号 */
 .mobile-button--small {
-  min-height: 32px;
-  min-width: 32px;
+  min-height: var(--size-control-md, 44px);
+  min-width: var(--size-control-md, 44px);
   padding: 6px 12px;
   font-size: 12px;
 }
@@ -170,6 +173,20 @@ const handleClick = (e) => {
   cursor: wait;
   pointer-events: none;
   opacity: 0.7;
+}
+
+/* 处理中的可见反馈：即使图标资源未加载也能看出在忙 */
+.mobile-button.is-loading::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.18), transparent);
+  animation: mobile-button-sheen 1.1s linear infinite;
+}
+
+@keyframes mobile-button-sheen {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(100%); }
 }
 
 /* 悬停效果（仅桌面） */
@@ -252,6 +269,8 @@ const handleClick = (e) => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 /* 深色模式 */
@@ -292,7 +311,8 @@ const handleClick = (e) => {
 /* 减少动画 */
 @media (prefers-reduced-motion: reduce) {
   .mobile-button,
-  .loading-spinner {
+  .loading-spinner,
+  .mobile-button.is-loading::after {
     transition: none;
     animation: none;
   }

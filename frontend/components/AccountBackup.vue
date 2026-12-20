@@ -46,12 +46,15 @@
         </MobileButton>
       </div>
 
-      <p
+      <RetryNote
         v-if="status"
-        role="status"
-      >
-        {{ status }}
-      </p>
+        :message="status"
+        :tone="tone"
+        :retryable="canRetry"
+        :retrying="Boolean(busy)"
+        :retry-label="offline ? '网络恢复后重试' : '重试'"
+        @retry="retryLast"
+      />
 
       <template v-if="mode === 'restore'">
         <p v-if="records.length">
@@ -62,7 +65,7 @@
           :key="name"
           class="restore-row"
         >
-          <span>
+          <span class="restore-row__text">
             {{ file?.email || email || name }}
             <small v-if="file">{{ file.region }} · {{ formatTime(file.updatedAt) }}</small>
             <small v-if="error">读取失败 · {{ error }}</small>
@@ -71,6 +74,7 @@
             v-if="!error"
             v-model="selected"
             type="checkbox"
+            class="restore-row__check"
             :value="name"
           >
         </label>
@@ -84,16 +88,14 @@
           autocomplete="off"
         >
           <template #label-info>
-            <details class="info">
-              <summary aria-label="关于备份主密码">
-                ⓘ
-              </summary>
-              <div class="info-bubble">
-                至少 8 位，短密码有离线爆破风险<br>
-                忘记主密码后无法恢复备份<br>
-                主密码仅在当前操作中使用，WebDAV 配置保存在此浏览器
-              </div>
-            </details>
+            <InfoHint
+              label="关于备份主密码"
+              :lines="[
+                '至少 8 位，短密码有离线爆破风险',
+                '忘记主密码后无法恢复备份',
+                '主密码仅在当前操作中使用，WebDAV 配置保存在此浏览器',
+              ]"
+            />
           </template>
         </MobileInput>
         <MobileInput
@@ -191,9 +193,12 @@
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import MobileButton from './MobileButton.vue'
 import MobileInput from './MobileInput.vue'
+import InfoHint from './InfoHint.vue'
+import RetryNote from './RetryNote.vue'
+import { useConnectivity } from '../composables/useConnectivity.js'
 import { backupAccounts, importAccounts, listBackups, previewRestore } from '../utils/accountBackup.js'
 import { readBackupSetting, writeBackupSetting } from '../utils/backupSettings.js'
 import { listAppleAccounts, loadAppleAccount, saveAppleAccount } from '../utils/credentials.js'
@@ -207,6 +212,13 @@ const lastBackup = ref(null)
 const status = ref('')
 const busy = ref('')
 const mode = ref('')
+// 记住最后一次操作，网络恢复或点重试时原样重跑
+const lastAction = ref(null)
+const retryable = ref(false)
+const tone = ref('info')
+const { online } = useConnectivity()
+const offline = computed(() => !online.value)
+const canRetry = computed(() => retryable.value && !busy.value)
 const master = ref('')
 const confirmation = ref('')
 const records = ref([])
@@ -252,12 +264,22 @@ function cancel() {
 
 async function run(action, pending, operation) {
   if (busy.value) return
+  lastAction.value = action
   busy.value = action
   status.value = pending
+  retryable.value = false
+  tone.value = 'info'
   try {
     await operation()
   } catch (error) {
-    status.value = error.message || '操作失败'
+    const message = error.message || '操作失败'
+    status.value = message
+    tone.value = 'error'
+    retryable.value = true
+    if (/离线|网络/.test(message) || error.offline) {
+      tone.value = 'warning'
+      retryable.value = true
+    }
   } finally {
     busy.value = ''
   }
@@ -278,6 +300,24 @@ async function rememberConfig(target) {
   }
   return true
 }
+
+// Every failing action leaves a retry entry; the retry replays the last one.
+function retryLast() {
+  const action = lastAction.value
+  if (!action || busy.value) return
+  if (action === 'test') testConnection()
+  else if (action === 'list') openRestore()
+  else if (action === 'backup') runBackup()
+  else if (action === 'preview') runPreview()
+  else if (action === 'import') runImport()
+}
+
+// 网络恢复后自动重试被离线打断的备份/恢复
+watch(online, (isOnline, wasOnline) => {
+  if (isOnline && !wasOnline && retryable.value && lastAction.value && !busy.value) {
+    retryLast()
+  }
+})
 
 function testConnection() {
   clearFlow()
@@ -368,23 +408,29 @@ function runImport() {
 .backup { padding: var(--space-4); overflow-wrap: anywhere; }
 fieldset { border: 0; padding: 0; margin: 0; min-width: 0; display: grid; gap: var(--space-3); }
 .actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
-.restore-row { display: flex; align-items: center; gap: var(--space-2); }
-.restore-row { justify-content: space-between; padding: var(--space-2) 0; border-bottom: 1px solid var(--color-border); }
-.restore-row small { display: block; color: var(--color-text-muted); }
-.restore-row input { flex-shrink: 0; }
-details { margin-top: var(--space-3); }
-summary { cursor: pointer; }
-.info { position: relative; margin: 0; }
-.info summary { list-style: none; }
-.info-bubble {
-  position: absolute;
-  z-index: 1;
-  width: min(230px, 52vw);
-  padding: var(--space-2);
-  background: var(--color-surface);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  font-size: var(--font-size-caption);
+/* 勾选项固定在最右，长文件名不挤走勾选框 */
+.restore-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  /* iOS 触控行高 ≥ 44px */
+  min-height: var(--size-control-md, 44px);
+  padding: var(--space-2) 0;
+  border-bottom: 1px solid var(--color-border);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
 }
+.restore-row__text { min-width: 0; overflow-wrap: anywhere; }
+.restore-row small { display: block; color: var(--color-text-muted); }
+.restore-row__check {
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  margin: 0;
+  accent-color: var(--color-primary);
+}
+details { margin-top: var(--space-3); }
+summary { cursor: pointer; min-height: var(--size-control-md, 44px); }
 .results { padding-inline-start: var(--space-5); margin: var(--space-2) 0; }
 </style>

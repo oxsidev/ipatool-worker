@@ -33,12 +33,13 @@
 
     <div class="home-page__results">
       <div class="home-page__results-inner px-5">
-        <p
+        <RetryNote
           v-if="searchError"
-          role="alert"
-        >
-          {{ searchError }}
-        </p>
+          :message="searchError"
+          retryable
+          :retrying="searching"
+          @retry="retrySearch"
+        />
         <!-- 搜索结果计数 -->
         <p
           v-if="searchResults.length > 0 && !searching"
@@ -215,7 +216,7 @@
                 </div>
               </div>
 
-              <!-- 错误面板 -->
+              <!-- 错误面板：失败后原地重试，不是死胡同 -->
               <div
                 v-if="downloadError && !purchaseRequired"
                 class="status-panel status-panel--danger"
@@ -229,8 +230,17 @@
                   {{ downloadError }}
                 </div>
                 <p class="status-panel__hint">
-                  已停止，未生成残缺链接 · 可重试
+                  已停止，未生成残缺链接
                 </p>
+                <MobileButton
+                  type="primary"
+                  size="medium"
+                  block
+                  :disabled="offline"
+                  @click="retryDownload"
+                >
+                  {{ offline ? '当前离线，网络恢复后重试' : '重试下载' }}
+                </MobileButton>
               </div>
             </div>
 
@@ -263,10 +273,10 @@
                   type="primary"
                   size="large"
                   block
-                  :disabled="!canDownload"
+                  :disabled="!canDownload || offline"
                   @click="startDownload"
                 >
-                  下载
+                  {{ offline ? '当前离线，恢复后可下载' : '下载' }}
                 </MobileButton>
               </template>
             </div>
@@ -290,6 +300,10 @@ import { useAppleAccountManager } from '../composables/useAppleAccountManager.js
 import { runPipeline } from '../utils/ipaPipeline.js'
 import { lookupApp, searchApps } from '../utils/appleApi.js'
 import { Search } from './icons.js'
+import RetryNote from './RetryNote.vue'
+import { useConnectivity } from '../composables/useConnectivity.js'
+import { OFFLINE_ERROR } from '../utils/connectivity.js'
+import { hydrate, writeDraft } from '../utils/formDraft.js'
 
 defineEmits(['navigate-settings'])
 
@@ -312,11 +326,15 @@ const downloadErrorStage = ref('')
 const purchaseRequired = ref(false)
 const purchaseMessage = ref('')
 
-// 搜索状态
-const searchQuery = ref('')
+// 搜索状态（输入保留在会话草稿里，刷新或回到前台后可继续）
+const SEARCH_DRAFT = 'download-search'
+const searchQuery = ref(hydrate({ query: '' }, SEARCH_DRAFT).query)
 const searching = ref(false)
 const searchError = ref('')
 const searchResults = ref([])
+const lastTerm = ref('')
+const { online } = useConnectivity()
+const offline = computed(() => !online.value)
 
 // 构建 accountRegions 供 AccountSelector 显示
 const accountRegionsMap = reactive({})
@@ -362,8 +380,11 @@ let searchDebounce = null
 function handleSearch() {
   clearTimeout(searchDebounce)
   const term = searchQuery.value.trim()
+  writeDraft(SEARCH_DRAFT, { query: searchQuery.value })
   if (!term) {
     searchResults.value = []
+    searchError.value = ''
+    lastTerm.value = ''
     return
   }
   if (/^\d+$/.test(term)) {
@@ -373,7 +394,19 @@ function handleSearch() {
   searchDebounce = setTimeout(() => doSearch(term), 400)
 }
 
+// 失败后点「重试」重跑上一次的关键词，而不是让用户重新输入
+function retrySearch() {
+  const term = lastTerm.value || searchQuery.value.trim()
+  if (term) doSearch(term)
+}
+
 async function doSearch(term) {
+  lastTerm.value = term
+  if (offline.value) {
+    searchError.value = OFFLINE_ERROR
+    searchResults.value = []
+    return
+  }
   searching.value = true
   searchError.value = ''
   searchResults.value = []
@@ -384,12 +417,19 @@ async function doSearch(term) {
       searchResults.value = await searchApps(term, currentRegion.value, 12)
     }
   } catch (e) {
-    searchError.value = e.message || 'Apple 搜索失败，请稍后重试'
+    searchError.value = (e.offline || e.code === 'network'
+      ? OFFLINE_ERROR
+      : e.message || 'Apple 搜索失败，请稍后重试')
     searchResults.value = []
   } finally {
     searching.value = false
   }
 }
+
+// 网络恢复后把因离线而失败的搜索补上
+watch(online, (isOnline, wasOnline) => {
+  if (isOnline && !wasOnline && searchError.value === OFFLINE_ERROR && lastTerm.value) retrySearch()
+})
 
 function selectApp(app) {
   selectedApp.value = app
@@ -433,8 +473,20 @@ function getPriceLabel(app) {
   return app.formattedPrice
 }
 
+function retryDownload() {
+  if (downloading.value) return
+  downloadError.value = ''
+  downloadErrorStage.value = ''
+  startDownload()
+}
+
 async function startDownload() {
-  if (!canDownload.value) return
+  if (!canDownload.value || downloading.value) return
+  if (offline.value) {
+    downloadError.value = OFFLINE_ERROR
+    downloadErrorStage.value = ''
+    return
+  }
   downloadError.value = ''
   downloadErrorStage.value = ''
   downloadResult.value = null
@@ -502,7 +554,9 @@ async function startDownload() {
       progressStage.value = `${downloadErrorStage.value || '下载'}失败`
     } else {
       downloadErrorStage.value = e.stageLabel || ''
-      downloadError.value = (e.message || '下载失败').replace(/[。.!！]+$/, '')
+      downloadError.value = (e.offline || e.code === 'network'
+        ? OFFLINE_ERROR
+        : e.message || '下载失败').replace(/[。.!！]+$/, '')
       // Leave the progress panel showing the stage that failed so the log and
       // the error panel agree on where it stopped.
       progressStage.value = `${downloadErrorStage.value || '下载'}失败`
@@ -568,6 +622,10 @@ async function startDownload() {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  /* iOS 惯性滚动 + 不把页面滚动链带到底层 */
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
 }
 
 .home-page__results-inner {
@@ -619,6 +677,7 @@ async function startDownload() {
 }
 
 .result-item__info {
+  min-width: 0;
   flex: 1;
   min-width: 0;
 }
@@ -793,6 +852,8 @@ async function startDownload() {
   position: fixed;
   inset: 0;
   z-index: 900;
+  /* fixed 元素忽略父级 padding，这里自己让出底部标签栏 */
+  padding-bottom: var(--shell-tabbar-offset, 0px);
   background: var(--overlay-sheet);
   display: flex;
   align-items: flex-end;
@@ -802,7 +863,8 @@ async function startDownload() {
 .download-sheet {
   width: 100%;
   max-width: 600px;
-  max-height: min(82vh, 720px);
+  /* 横屏（高度 ~390）时也留住标题和操作行 */
+  max-height: min(85dvh, 720px);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -813,6 +875,7 @@ async function startDownload() {
 
 .download-sheet__handle {
   width: 36px;
+  /* 拖动条本身细，但可点区域够大 */
   height: 4px;
   margin: var(--space-3) auto var(--space-2);
   border-radius: var(--radius-xs);
@@ -861,8 +924,10 @@ async function startDownload() {
 }
 
 .download-sheet__close {
-  width: var(--size-8);
-  height: var(--size-8);
+  /* 触控目标 ≥ 44px */
+  width: var(--size-control-md, 44px);
+  height: var(--size-control-md, 44px);
+  flex-shrink: 0;
   border: 0;
   border-radius: var(--radius-full);
   background: var(--color-surface-muted);
@@ -876,6 +941,9 @@ async function startDownload() {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
   padding: 0 var(--space-4) var(--space-4);
   display: flex;
   flex-direction: column;

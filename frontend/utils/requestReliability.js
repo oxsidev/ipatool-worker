@@ -1,3 +1,5 @@
+import { markRequestSucceeded } from './connectivity.js'
+
 const messages = new Map([
   ['network', '网络连接失败，请检查网络后重试'],
   ['timeout', '请求超时，请稍后重试'],
@@ -57,7 +59,10 @@ export async function reliableRequest(operation, {
     const timer = setTimeout(() => controller.abort(), Math.min(remaining, attemptTimeout))
     let error
     try {
-      return await operation(controller.signal)
+      const result = await operation(controller.signal)
+      // The Worker answered: the link is up, whatever navigator.onLine says.
+      markRequestSucceeded()
+      return result
     } catch (cause) {
       error = controller.signal.aborted ? new RequestError('timeout')
         : cause instanceof RequestError ? cause

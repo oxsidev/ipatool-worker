@@ -3,6 +3,8 @@
  * Handles credentials, response parsing, and error handling
  */
 
+import { markRequestFailed, markRequestSucceeded } from './connectivity.js'
+
 /**
  * Fetch wrapper that includes credentials: 'include' and parses JSON response
  * @param {string} url - The URL to fetch
@@ -17,8 +19,16 @@ export const apiFetch = async (url, options = {}) => {
     credentials: 'include',
   }
 
-  // Perform the fetch
-  const response = await fetch(url, fetchOptions)
+  // Perform the fetch. A network error also tells the offline banner that the
+  // link is down even while navigator.onLine still claims otherwise.
+  let response
+  try {
+    response = await fetch(url, fetchOptions)
+  } catch (error) {
+    markRequestFailed()
+    throw error
+  }
+  markRequestSucceeded()
 
   // Parse JSON response
   let data

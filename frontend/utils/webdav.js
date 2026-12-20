@@ -1,4 +1,5 @@
 import { accountFilePattern } from './accountBackup.js'
+import { isOfflineError, markRequestFailed, markRequestSucceeded } from './connectivity.js'
 
 export const davDefaults = {
   url: 'https://box.oonn.me/dav',
@@ -77,9 +78,16 @@ export function createDav({ url, username, password, directory }, request = fetc
         },
         body,
       })
-    } catch {
-      throw new Error('无法连接 WebDAV 代理')
+    } catch (error) {
+      // A dead link is not a broken WebDAV setup: say so and let the caller
+      // offer a retry instead of sending the user to re-enter the config.
+      if (isOfflineError(error)) {
+        markRequestFailed()
+        throw new Error('当前离线，网络恢复后重试 WebDAV', { cause: error })
+      }
+      throw new Error('无法连接 WebDAV 代理', { cause: error })
     }
+    markRequestSucceeded()
     if (response.ok || allow.includes(response.status)) return response
     throw fail(method, response.status)
   }

@@ -39,7 +39,7 @@
     <template v-else>
       <div class="vs-list">
         <label
-          v-for="(ver, idx) in versions"
+          v-for="ver in versions"
           :key="ver.id"
           class="vs-item"
           :class="{ active: selectedId === ver.id }"
@@ -325,6 +325,7 @@ watch(manualId, (v) => {
 }
 
 .vs-retry {
+  min-height: var(--size-control-md, 44px);
   padding: 4px 12px;
   border-radius: var(--radius-md, 8px);
   border: 1px solid var(--color-border, #ebebeb);
@@ -343,12 +344,19 @@ watch(manualId, (v) => {
   display: flex;
   flex-direction: column;
   gap: var(--space-2, 8px);
+  /* 长版本列表在 sheet 内滚动，不把弹层顶出去 */
+  max-height: min(46dvh, 360px);
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
 }
 
 .vs-item {
   display: flex;
   align-items: flex-start;
   gap: var(--space-3, 12px);
+  /* 触控目标 ≥ 44px */
+  min-height: var(--size-control-md, 44px);
   padding: var(--space-2, 8px) var(--space-3, 12px);
   border-radius: var(--radius-lg, 12px);
   border: 1px solid var(--color-border, #ebebeb);
@@ -450,6 +458,8 @@ watch(manualId, (v) => {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  /* 触控目标 ≥ 44px */
+  min-height: var(--size-control-md, 44px);
   padding: 4px 0;
   background: transparent;
   border: none;

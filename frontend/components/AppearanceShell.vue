@@ -188,9 +188,12 @@ function setAccentColor(color) {
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  /* 触控目标 ≥ 44px */
+  min-height: var(--size-control-md, 44px);
+  min-width: 44px;
   border: none;
   background: transparent;
-  padding: 0;
+  padding: 0 var(--space-1, 4px) 0 0;
   font-size: 15px;
   font-weight: 500;
   color: var(--color-primary);
@@ -216,6 +219,9 @@ function setAccentColor(color) {
 .ap-body {
   flex: 1;
   overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
 }
 
 .ap-section {
@@ -249,7 +255,8 @@ function setAccentColor(color) {
   display: flex;
   align-items: center;
   gap: 12px;
-  min-height: var(--size-control-lg);
+  /* 触控目标 ≥ 44px */
+  min-height: max(var(--size-control-lg), var(--size-control-md, 44px));
   padding: 12px 16px;
   border: 0;
   border-bottom: 1px solid var(--color-border);

@@ -207,7 +207,8 @@ onUnmounted(() => {
 
 .desktop-logout {
   margin-left: auto;
-  height: 36px;
+  /* 触控目标 ≥ 44px */
+  min-height: var(--size-control-md, 44px);
   padding: 0 var(--space-3);
   border: 1px solid var(--color-border, #e5e5e7);
   border-radius: var(--radius-lg);
@@ -319,6 +320,37 @@ onUnmounted(() => {
 
 .shell-main.with-mobile-tabs {
   padding-bottom: calc(72px + env(safe-area-inset-bottom) + 8px);
+}
+
+/* 底部标签栏占位，供 fixed 弹层（sheet）参考，避免被栏遮住 */
+.shell {
+  --shell-tabbar-offset: 0px;
+}
+
+.shell.mobile-layout {
+  --shell-tabbar-offset: calc(72px + env(safe-area-inset-bottom) + 8px);
+}
+
+/* 横屏小屏（高度 < 500）压缩底栏，给内容留出可视高度 */
+@media (max-width: 900px) and (max-height: 500px) {
+  .mobile-tabs {
+    height: 56px;
+    padding: 4px 16px 0;
+  }
+
+  .mobile-tab {
+    flex-direction: row;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .shell-main.with-mobile-tabs {
+    padding-bottom: calc(56px + env(safe-area-inset-bottom) + 4px);
+  }
+
+  .shell.mobile-layout {
+    --shell-tabbar-offset: calc(56px + env(safe-area-inset-bottom) + 4px);
+  }
 }
 
 /* ===== Dark Mode ===== */

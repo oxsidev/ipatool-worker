@@ -51,7 +51,11 @@
         <span class="acct-chip__email">{{ displayEmail }}</span>
         <span v-if="accountRegions[displayEmail]" class="acct-chip__region">{{ accountRegions[displayEmail] }}</span>
       </div>
-      <span class="acct-chip__arrow" v-html="chevronDownIcon" />
+      <span
+        class="acct-chip__arrow"
+        :class="{ 'is-open': showPicker }"
+        v-html="chevronDownIcon"
+      />
     </button>
 
     <!-- Bottom Sheet Picker -->
@@ -208,6 +212,8 @@ function pickAccount(email) {
   align-items: center;
   gap: 8px;
   width: 100%;
+  /* 触控目标 ≥ 44px */
+  min-height: var(--size-control-md, 44px);
   padding: 5px 10px;
   border-radius: 8px;
   background: var(--color-surface-muted);
@@ -215,6 +221,7 @@ function pickAccount(email) {
   min-width: 0;
   text-align: left;
   cursor: default;
+  -webkit-tap-highlight-color: transparent;
 }
 
 .acct-chip--clickable {
@@ -276,6 +283,13 @@ function pickAccount(email) {
   width: 16px;
   height: 16px;
 }
+/* 展开时箭头转向，提示「向下展开」 */
+.acct-chip__arrow {
+  transition: transform 0.2s ease;
+}
+.acct-chip__arrow.is-open {
+  transform: rotate(180deg);
+}
 
 /* ═══════════════════════════════════════
    Bottom Sheet
@@ -284,6 +298,8 @@ function pickAccount(email) {
   position: fixed;
   inset: 0;
   z-index: 1000;
+  /* fixed 元素忽略父级 padding，这里自己让出底部标签栏 */
+  padding-bottom: var(--shell-tabbar-offset, 0px);
   background: rgba(0, 0, 0, 0.45);
   display: flex;
   align-items: flex-end;
@@ -294,10 +310,12 @@ function pickAccount(email) {
   max-width: 600px;
   background: var(--color-surface);
   border-radius: 16px 16px 0 0;
-  max-height: min(70vh, 480px);
+  /* 横屏小屏时也不顶到状态栏 */
+  max-height: min(85vh, 480px);
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 .sheet__handle {
   width: 36px;
@@ -328,8 +346,9 @@ function pickAccount(email) {
   margin: 0;
 }
 .sheet__close {
-  width: 32px;
-  height: 32px;
+  /* 触控目标 ≥ 44px */
+  width: 44px;
+  height: 44px;
   border-radius: 50%;
   border: none;
   background: var(--color-surface-muted);
@@ -360,6 +379,8 @@ function pickAccount(email) {
   display: flex;
   align-items: center;
   width: 100%;
+  /* 触控目标 ≥ 44px */
+  min-height: var(--size-control-md, 44px);
   padding: 12px;
   border-radius: 12px;
   border: 1px solid var(--color-border);

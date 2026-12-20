@@ -286,6 +286,9 @@ onMounted(load)
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
   padding: 0 16px 24px;
   display: flex;
   flex-direction: column;
@@ -332,7 +335,8 @@ onMounted(load)
 .batch-toolbar {
   display: flex;
   align-items: center;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 8px 12px;
   padding: 10px 16px;
   background: var(--color-surface, #fff);
   border-radius: 10px;
@@ -341,14 +345,18 @@ onMounted(load)
   display: flex;
   align-items: center;
   gap: 6px;
+  /* 触控目标 ≥ 44px，勾选框本身仍是小方块 */
+  min-height: var(--size-control-md, 44px);
   font-size: 14px;
   cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
 }
 .selected-info {
   font-size: 13px;
   color: var(--color-text-secondary, #888);
 }
 .btn.batch-delete {
+  min-height: var(--size-control-md, 44px);
   padding: 6px 14px;
   border-radius: 6px;
   font-size: 13px;
@@ -378,14 +386,37 @@ onMounted(load)
   transition: border-color 0.15s;
 }
 .item.selected { border-color: var(--color-primary, #0a84ff); }
-.checkbox-cell { display: flex; align-items: center; cursor: pointer; }
-.checkbox-cell input { width: 18px; height: 18px; accent-color: var(--color-primary, #0a84ff); }
+.checkbox-cell {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  /* 触控目标 ≥ 44px */
+  width: 44px;
+  height: 44px;
+  margin: -10px 0 -10px -10px;
+  flex-shrink: 0;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.checkbox-cell input { width: 20px; height: 20px; accent-color: var(--color-primary, #0a84ff); }
 .info { flex: 1; min-width: 0; }
 .title { font-size: 15px; font-weight: 600; margin-bottom: 4px; }
-.meta { font-size: 13px; color: var(--color-text-secondary, #888); }
+.meta {
+  font-size: 13px;
+  color: var(--color-text-secondary, #888);
+  overflow-wrap: anywhere;
+}
 .meta-tiny { font-size: 12px; color: var(--color-text-tertiary, #aaa); margin-top: 4px; }
 .actions { display: flex; gap: 8px; flex-shrink: 0; }
+@media (max-width: 420px) {
+  .actions { flex-direction: column; align-items: stretch; }
+}
 .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  /* iOS 触控目标 ≥ 44px */
+  min-height: var(--size-control-md, 44px);
   padding: 6px 12px;
   border-radius: 6px;
   font-size: 13px;

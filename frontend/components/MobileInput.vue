@@ -380,11 +380,14 @@ defineExpose({
   height: 18px;
 }
 
-/* 清除按钮 — Orbit v3: 18x18 圆形，避免在搜索框中显得过大 */
+/* 清除按钮 — Orbit v3: 18x18 圆形，避免在搜索框中显得过大；
+   命中区域通过 ::before 扩到 44px */
 .mobile-input__clear {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  position: relative;
+  z-index: 1;
   width: 18px;
   height: 18px;
   min-width: 18px;
@@ -405,14 +408,24 @@ defineExpose({
   background: var(--color-text-tertiary, #c0c0c0);
 }
 
-/* 密码眼睛按钮 */
+.mobile-input__clear::before {
+  content: '';
+  position: absolute;
+  inset: -13px;
+}
+
+/* 密码眼睛按钮 — 视觉 24px，触控目标 44px */
 .mobile-input__eye {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 24px;
   height: 24px;
+  margin: -10px -8px -10px 0;
   padding: 0;
+  /* 视觉 24px，::before 把命中区域撑到 44px */
+  position: relative;
+  z-index: 1;
   background: transparent;
   border: none;
   color: var(--color-text-secondary, #6e6e80);
@@ -429,6 +442,17 @@ defineExpose({
 .mobile-input__eye svg {
   width: 18px;
   height: 18px;
+}
+
+.mobile-input__eye::before {
+  content: '';
+  position: absolute;
+  inset: -10px -10px;
+}
+
+.mobile-input__eye svg {
+  position: relative;
+  z-index: 1;
 }
 
 .mobile-input__error,

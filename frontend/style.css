@@ -76,6 +76,23 @@
     min-height: 100%;
   }
 
+  /* 小屏不横向滚动：任何子元素溢出都在自己的容器里裁掉 */
+  html,
+  body {
+    max-width: 100%;
+    overflow-x: hidden;
+    /* iOS 点击高亮统一交给组件自己控制 */
+    -webkit-tap-highlight-color: rgba(0, 0, 0, 0.08);
+    text-size-adjust: 100%;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  img,
+  video,
+  canvas {
+    max-width: 100%;
+  }
+
   html,
   body {
     margin: 0;

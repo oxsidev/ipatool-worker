@@ -33,7 +33,12 @@ defineProps({
 
 <style scoped>
 .mobile-tag {
+  /* 长标签截断而不撑破容器 */
+  max-width: 100%;
+  min-width: 0;
   display: inline-flex;
+  overflow: hidden;
+  text-overflow: ellipsis;
   align-items: center;
   justify-content: center;
   font-family: var(--font-body);
