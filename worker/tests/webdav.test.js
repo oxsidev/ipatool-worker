@@ -6,7 +6,7 @@ import {
   accountFilename, backupAccounts, decryptAccount, encryptAccount, importAccounts, listBackups,
   parseBackup, previewRestore,
 } from '../../frontend/utils/accountBackup.js'
-import { createDav } from '../../frontend/utils/webdav.js'
+import { createDav, davDefaults } from '../../frontend/utils/webdav.js'
 
 vi.mock('../src/wisp', () => ({ handleWisp: vi.fn() }))
 
@@ -27,6 +27,12 @@ function proxyRequest(url, method = 'GET', body) {
     body,
     ...(body instanceof ReadableStream ? { duplex: 'half' } : {}),
   })
+}
+
+function mkcolParent(path) {
+  const parts = path.replace(/\/$/, '').split('/')
+  parts.pop()
+  return parts.join('/') + '/'
 }
 
 function stream(...lengths) {
@@ -102,6 +108,11 @@ describe('WebDAV proxy', () => {
     expect(await response.text()).not.toContain('sensitive')
   })
 
+  it('passes through only the upstream statuses the client interprets', async () => {
+    const fetch = vi.fn(async () => new Response('ok', { status: 203 }))
+    expect((await handleWebDav(proxyRequest(destination), fetch)).status).toBe(502)
+  })
+
   it('enforces the maximum on streamed requests and responses', async () => {
     const fetch = vi.fn(async () => new Response(stream(max, 1)))
     expect((await handleWebDav(proxyRequest(destination, 'PUT', stream(max, 1)), fetch)).status).toBe(413)
@@ -123,7 +134,8 @@ it('backs up and selectively restores through a Folder-style DAV class 1 mock', 
     if (init.headers.get('authorization') !== auth) return new Response('private error', { status: 401 })
     const path = url.pathname
     if (init.method === 'MKCOL') {
-      if (directories.has(path)) return new Response(null, { status: 405 })
+      // RFC 4918: 405 for an existing collection, and also for a missing parent.
+      if (directories.has(path) || !directories.has(mkcolParent(path))) return new Response(null, { status: 405 })
       directories.add(path)
       return new Response(null, { status: 201 })
     }
@@ -177,4 +189,129 @@ it('backs up and selectively restores through a Folder-style DAV class 1 mock', 
   expect(save).toHaveBeenCalledTimes(1)
   expect(local.get(first.email)).toEqual({ password: 'keep existing' })
   expect(local.get(second.email)).toEqual(second)
+})
+
+describe('WebDAV directory creation', () => {
+  const credentials = { url: destination, username: 'alone', password: 'test-password' }
+
+  function davRequest(routes) {
+    const seen = []
+    const request = async (path, init) => {
+      const method = init.headers['x-dav-method']
+      const { pathname } = new URL(init.headers['x-dav-url'])
+      seen.push(`${method} ${pathname}`)
+      return routes(method, pathname)
+    }
+    return { seen, request }
+  }
+
+  it('fails the backup when MKCOL cannot create the folder', async () => {
+    // 405 covers an existing collection and a missing parent alike, so a 405 on
+    // a folder that does not exist means the configured path is unusable.
+    const { seen, request } = davRequest(method => new Response(null, { status: method === 'MKCOL' ? 405 : 404 }))
+    const dav = createDav({ ...davDefaults, ...credentials, directory: 'ipatool/accounts' }, request)
+    await expect(dav.ensureDirectory()).rejects.toThrow('WebDAV MKCOL 失败（HTTP 405）')
+    expect(seen).toEqual([
+      'MKCOL /dav/ipatool/',
+      'PROPFIND /dav/ipatool/',
+    ])
+  })
+
+  it('accepts a folder a concurrent client created, and an existing parent', async () => {
+    const { seen, request } = davRequest((method, path) => {
+      if (method === 'PROPFIND') return new Response(null, { status: path.includes('ipatool') ? 207 : 404 })
+      return new Response(null, { status: 405 })
+    })
+    const dav = createDav({ ...davDefaults, ...credentials, directory: 'ipatool/accounts' }, request)
+    await expect(dav.ensureDirectory()).resolves.toBeUndefined()
+    expect(seen).toEqual([
+      'MKCOL /dav/ipatool/',
+      'PROPFIND /dav/ipatool/',
+      'MKCOL /dav/ipatool/accounts/',
+      'PROPFIND /dav/ipatool/accounts/',
+    ])
+  })
+
+  it('creates a fresh directory tree level by level', async () => {
+    const existing = new Set(['/dav/'])
+    const { request } = davRequest((method, path) => {
+      if (method === 'PROPFIND') return new Response(null, { status: existing.has(path) ? 207 : 404 })
+      if (method === 'MKCOL') {
+        const parent = path.replace(/[^/]+\/$/, '')
+        if (existing.has(path) || !existing.has(parent)) return new Response(null, { status: 405 })
+        existing.add(path)
+        return new Response(null, { status: 201 })
+      }
+      return new Response(null, { status: 405 })
+    })
+    const dav = createDav({ ...davDefaults, ...credentials, directory: 'ipatool/accounts' }, request)
+    await expect(dav.ensureDirectory()).resolves.toBeUndefined()
+    expect([...existing]).toEqual(['/dav/', '/dav/ipatool/', '/dav/ipatool/accounts/'])
+  })
+})
+
+describe('local credential writes', () => {
+  // Minimal IndexedDB transaction model. A write either commits (request
+  // onsuccess, then transaction oncomplete) or fails (request onerror, then
+  // transaction onerror/onabort) with the write rolled back.
+  function fakeTransaction() {
+    const state = { fail: false }
+    const stores = { apple: new Map(), meta: new Map() }
+    const transaction = (name = 'apple') => {
+      const store = stores[name]
+      const tx = {}
+      const fail = state.fail
+      state.fail = false
+      tx.objectStore = () => ({
+        put(record) {
+          const req = {}
+          if (fail) {
+            tx.error = new Error('quota exceeded')
+            queueMicrotask(() => { req.onerror?.(); tx.onerror?.(); tx.onabort?.() })
+            return req
+          }
+          store.set(name === 'meta' ? record.id : record.email, record)
+          queueMicrotask(() => {
+            req.onsuccess?.()
+            // A transaction only completes if the caller listens for it;
+            // a bare request write settles on its own.
+            if (tx.oncomplete || tx.onerror || tx.onabort) queueMicrotask(() => tx.oncomplete?.())
+          })
+          return req
+        },
+        get(id) {
+          const req = { result: store.get(id) }
+          queueMicrotask(() => req.onsuccess?.())
+          return req
+        },
+      })
+      return tx
+    }
+    const indexedDb = {
+      open: () => {
+        const request = { result: { transaction, objectStoreNames: { contains: name => name in stores } } }
+        queueMicrotask(() => request.onsuccess?.())
+        return request
+      },
+    }
+    return { stores, state, transaction, indexedDb }
+  }
+
+  it('reports a write rolled back after its request succeeded', async () => {
+    const db = fakeTransaction()
+    const save = ({ email }) => {
+      const tx = db.transaction('apple')
+      return new Promise((resolve, reject) => {
+        const req = tx.objectStore().put({ email })
+        // Request-level success is not a commit: the transaction can still abort.
+        req.onsuccess = () => { db.state.fail = true; queueMicrotask(() => tx.onabort()) }
+        req.onerror = () => reject(req.error)
+        tx.oncomplete = () => resolve()
+        tx.onerror = () => reject(tx.error)
+        tx.onabort = () => reject(tx.error)
+      })
+    }
+    const results = await importAccounts([{ email: 'e@example.com', password: 'x', region: 'US' }], save)
+    expect(results).toEqual([{ email: 'e@example.com', ok: false, message: '写入本地凭据失败' }])
+  })
 })

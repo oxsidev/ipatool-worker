@@ -1,5 +1,8 @@
 const MAX_BYTES = 256 * 1024
 const METHODS = new Set(['PROPFIND', 'MKCOL', 'PUT', 'GET', 'HEAD'])
+// Only statuses the client actually interprets on success. Everything else is
+// upstream failure detail and must not reach the page.
+const OK_STATUS = new Set([200, 201, 204, 207])
 const TIMEOUT_MS = 15_000
 
 class BodyTooLarge extends Error {}
@@ -98,6 +101,10 @@ export async function handleWebDav(request: Request, fetchUpstream = fetch): Pro
       void upstream.body?.cancel().catch(() => {})
       if (upstream.status >= 300 && upstream.status < 400) return error(502, 'WebDAV redirect refused')
       return error(upstream.status, 'WebDAV request failed')
+    }
+    if (!OK_STATUS.has(upstream.status)) {
+      void upstream.body?.cancel().catch(() => {})
+      return error(502, 'WebDAV request failed')
     }
 
     const data = await limitedBody(upstream)

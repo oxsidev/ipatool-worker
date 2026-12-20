@@ -263,18 +263,28 @@ async function run(action, pending, operation) {
   }
 }
 
-async function configuredDav() {
-  const snapshot = { ...config }
-  const dav = createDav(snapshot)
-  await writeBackupSetting('config', snapshot)
-  return dav
+function configuredDav() {
+  return createDav({ ...config })
+}
+
+// Persisting the form must never abort the operation the user just asked for;
+// the worst case is that an untested address has to be retyped next visit.
+async function rememberConfig(target) {
+  try {
+    await writeBackupSetting('config', { ...config })
+  } catch {
+    status.value = `${target} · 无法在本地保存 WebDAV 配置`
+    return false
+  }
+  return true
 }
 
 function testConnection() {
   clearFlow()
   return run('test', '正在测试连接…', async () => {
-    await (await configuredDav()).test()
-    status.value = 'WebDAV 连接成功，配置已保存'
+    const dav = configuredDav()
+    await dav.test()
+    if (await rememberConfig('WebDAV 连接成功')) status.value = 'WebDAV 连接成功，配置已保存'
   })
 }
 
@@ -290,7 +300,7 @@ function runBackup() {
     if (master.value !== confirmation.value) throw new Error('两次输入的主密码不一致')
     const password = master.value
     master.value = confirmation.value = ''
-    const dav = await configuredDav()
+    const dav = configuredDav()
     const emails = await listAppleAccounts()
     const results = await backupAccounts(emails, loadAppleAccount, dav, password)
     lastBackup.value = { time: new Date().toISOString(), results }
@@ -302,15 +312,18 @@ function runBackup() {
     } catch {
       status.value = `${summary} · 保存备份结果失败`
     }
+    await rememberConfig(summary)
   })
 }
 
 function openRestore() {
   clearFlow()
   return run('list', '正在读取云端账号…', async () => {
-    records.value = await listBackups(await configuredDav())
+    records.value = await listBackups(configuredDav())
     mode.value = 'restore'
-    status.value = records.value.length ? '云端备份列表已读取' : '云端目录中没有账号备份'
+    const summary = records.value.length ? '云端备份列表已读取' : '云端目录中没有账号备份'
+    status.value = summary
+    await rememberConfig(summary)
   })
 }
 

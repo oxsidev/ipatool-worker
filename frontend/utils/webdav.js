@@ -56,6 +56,13 @@ export function createDav({ url, username, password, directory }, request = fetc
     new TextEncoder().encode(username + ':' + password), byte => String.fromCharCode(byte),
   ).join(''))
 
+  function fail(method, status) {
+    if (status === 401) return new Error('鉴权失败，请检查管理员会话和 WebDAV 用户名及密码')
+    if (status === 413) return new Error('WebDAV 请求或响应超过 256 KiB')
+    if (status === 504) return new Error('WebDAV 请求超时')
+    return new Error(`WebDAV ${method} 失败（HTTP ${status}）`)
+  }
+
   async function send(method, target, { depth = 0, body, allow = [] } = {}) {
     let response
     try {
@@ -74,22 +81,32 @@ export function createDav({ url, username, password, directory }, request = fetc
       throw new Error('无法连接 WebDAV 代理')
     }
     if (response.ok || allow.includes(response.status)) return response
-    if (response.status === 401) throw new Error('鉴权失败，请检查管理员会话和 WebDAV 用户名及密码')
-    if (response.status === 413) throw new Error('WebDAV 请求或响应超过 256 KiB')
-    if (response.status === 504) throw new Error('WebDAV 请求超时')
-    throw new Error(`WebDAV ${method} 失败（HTTP ${response.status}）`)
+    throw fail(method, response.status)
+  }
+
+  async function exists(target) {
+    return (await send('PROPFIND', target, { allow: [404] })).ok
   }
 
   return {
     async test() {
+      // Nearest existing ancestor. Creating a directory needs that ancestor, and
+      // a fresh install has none of the configured levels yet.
       for (const target of [...paths].reverse().concat(base)) {
-        const response = await send('PROPFIND', target, { allow: [404] })
-        if (response.ok) return
+        if (await exists(target)) return target
       }
       throw new Error('找不到 WebDAV 目录或父目录')
     },
     async ensureDirectory() {
-      for (const target of paths) await send('MKCOL', target, { allow: [405] })
+      // MKCOL is only valid on a missing collection. A 405 means the collection
+      // already exists, but RFC 4918 also allows 405 when the parent is missing,
+      // so re-probe before trusting it. Anything else (401, 409, 5xx) must fail:
+      // continuing would report success and then drop the account from every
+      // subsequent backup while the copy in this folder is never refreshed.
+      for (const target of paths) {
+        const response = await send('MKCOL', target, { allow: [405] })
+        if (!response.ok && !(await exists(target))) throw fail('MKCOL', response.status)
+      }
     },
     async put(name, data) {
       await send('PUT', new URL(name, folder), { body: JSON.stringify(data) })
