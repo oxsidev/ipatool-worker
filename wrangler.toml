@@ -23,6 +23,9 @@ command = "pnpm install --frozen-lockfile && cd worker && npm install --ignore-s
 directory = "./dist"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
+# Route every request through the Worker so security headers apply to
+# static assets too (otherwise existing files bypass the Worker).
+run_worker_first = true
 
 # Private R2 bucket where patched IPAs live. Capacity-driven cleanup runs
 # after each upload + each /d/ download; daily cron at 04:00 Beijing wipes
