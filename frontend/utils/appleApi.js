@@ -648,6 +648,7 @@ function fetchCatalog(url) {
     const resp = await fetch(url, { mode: 'cors', signal })
     if (!resp.ok) throw responseError(resp)
     const json = await resp.json()
-    return json.results || []
+    if (!Array.isArray(json?.results)) throw new Error('Apple 返回的应用目录无法解析')
+    return json.results
   }, true)
 }

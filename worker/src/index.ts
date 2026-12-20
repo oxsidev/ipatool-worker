@@ -14,9 +14,12 @@ import {
   handleListAssets,
   handleDeleteAsset,
   handleBatchDelete,
+  handleAssetRetention,
+  handleAssetExport,
 } from './r2'
 import { handleManifest, handleDownload, handleInstallPage } from './install'
 import { runScheduledCleanup } from './cleanup'
+import { handleRetentionPolicy } from './retention'
 import {
   applyInstallPageHeaders,
   applySecurityHeaders,
@@ -142,6 +145,18 @@ async function route(
     const session = await requireSession(env, request)
     if (session instanceof Response) return session
     return handleListAssets(request, env)
+  }
+  const assetAction = path.match(/^\/r2\/(keep|export)\/([A-Za-z0-9_-]{1,64})$/)
+  if (path === '/r2/retention' || assetAction) {
+    const session = await requireSession(env, request)
+    if (session instanceof Response) return session
+    if (!assetAction) return handleRetentionPolicy(request, env)
+    const [, action, assetId] = assetAction
+    const method = action === 'keep' ? 'PUT' : 'GET'
+    if (request.method !== method) return methodNotAllowed(method)
+    return action === 'keep'
+      ? handleAssetRetention(request, env, assetId!)
+      : handleAssetExport(request, env, assetId!)
   }
   const deleteMatch = path.match(/^\/r2\/object\/([^/]+)$/)
   if (deleteMatch) {
