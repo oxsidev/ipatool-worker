@@ -18,7 +18,14 @@ test('credential, lock, verification, SAP, and unknown failures stop immediately
   for (const [failure, kind] of [
     [{ customerMessage: 'Invalid credentials', status: 503 }, 'credentials'],
     [{ customerMessage: 'Apple account locked' }, 'locked'],
-    [{ failureType: -5000 }, 'mfa'],
+    // -5000 is Apple's "check the account information you entered and try
+    // again", i.e. a credentials answer. It used to be classified as a
+    // verification prompt, which told the user to type a code they never had.
+    [{ failureType: -5000 }, 'credentials'],
+    [{ failureType: '-5000', customerMessage: 'Check the account information you entered and try again.' }, 'credentials'],
+    // A real verification prompt is an explicit challenge code.
+    [{ failureType: -1006 }, 'mfa'],
+    [{ needsMfa: true, customerMessage: 'Apple 账号需要二次验证码' }, 'mfa'],
     [{ customerMessage: 'Verification code required', status: 429 }, 'mfa'],
     [{ failureType: 'SapSigningError', status: 502 }, 'unknown'],
     [{ failureType: 'Unexpected', status: 403 }, 'unknown'],
@@ -32,6 +39,13 @@ test('credential, lock, verification, SAP, and unknown failures stop immediately
     assert.equal(result.loginFailure, kind)
     assert.equal(calls, 1)
   }
+  // The user-facing hint for a wrong password never mentions a code.
+  const wrongPassword = await retryAppleLogin(
+    async () => ({ _state: 'failure', failureType: '-5000' }),
+    { wait: () => assert.fail('Unexpected retry') },
+  )
+  assert.equal(wrongPassword.loginFailure, 'credentials')
+  assert.doesNotMatch(wrongPassword.customerMessage, /验证码/)
 })
 
 test('network and 5xx failures can recover', async () => {

@@ -56,7 +56,18 @@ export function buildPlist(value) {
 
 // Parser uses DOMParser (available in browsers and modern Node via JSDOM).
 
+let parserOverride = null
+
+/**
+ * Supply an XML parser for environments without a global `DOMParser` (the
+ * Node test runner). The browser never calls this: it keeps the native parser.
+ */
+export function setXmlParser(parser) {
+  parserOverride = parser
+}
+
 function getDomParser() {
+  if (parserOverride) return parserOverride
   if (typeof DOMParser !== 'undefined') return new DOMParser()
   throw new Error('DOMParser not available')
 }
@@ -95,12 +106,18 @@ function parseNode(node) {
     }
     case 'dict': {
       const obj = {}
+      // Pair each <key> with the very next element. Advancing the index past the
+      // consumed value (instead of assuming a strict key/value alternation)
+      // keeps a stray element such as a comment node or an unpaired <key> from
+      // shifting every following pair onto the wrong value.
       const children = Array.from(node.childNodes).filter((n) => n.nodeType === 1)
-      for (let i = 0; i < children.length; i += 2) {
+      for (let i = 0; i < children.length; i++) {
         const keyNode = children[i]
-        const valueNode = children[i + 1]
         if (!keyNode || keyNode.tagName !== 'key') continue
+        const valueNode = children[i + 1]
+        if (!valueNode) break
         obj[keyNode.textContent || ''] = parseNode(valueNode)
+        i += 1
       }
       return obj
     }

@@ -29,7 +29,7 @@ import {
   type PartRecord,
   type UploadRecord,
 } from './download-guard'
-import { generateAssetId } from './links'
+import { buildLinkSegment, generateAssetId } from './links'
 
 interface UploadInitBody {
   bundleId: string
@@ -427,7 +427,11 @@ export async function handleUploadComplete(
   // threshold; run cleanup in the background so the client doesn't wait.
   ctx.waitUntil(ensureCapacity(env).catch((err) => console.warn('ensureCapacity failed:', err)))
 
-  return jsonResponse({ ok: true, assetId, size: record.size, stage: 'ready' })
+  // Mint the link here, not in the browser: only the Worker holds the HMAC
+  // secret, and a client-built `/m/<assetId>` is an unsigned legacy link that
+  // stops working as soon as INSTALL_LEGACY_LINKS is turned off.
+  const segment = await buildLinkSegment(env, assetId, Date.now())
+  return jsonResponse({ ok: true, assetId, segment, size: record.size, stage: 'ready' })
 }
 
 export async function handleUploadAbort(req: Request, env: Env): Promise<Response> {

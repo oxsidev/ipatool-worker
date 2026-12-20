@@ -75,6 +75,9 @@ export function useAppleAccountManager() {
 
   /**
    * Verify Apple ID + optional MFA, save credentials to IndexedDB.
+   *
+   * `login` is the handle from useAppleLoginRetry(): its `signal` reaches the
+   * Apple requests so cancelling the dialog actually stops the login.
    */
   async function verifyAndAddAccount(email, password, mfa, login) {
     verifying.value = true
@@ -83,12 +86,13 @@ export function useAppleAccountManager() {
 
     try {
       const store = new Store()
-      const result = await store.authenticate(email, password, mfa || '', login)
+      const result = await store.authenticate(email, password, mfa || '', {
+        signal: login?.signal,
+      })
       login?.signal?.throwIfAborted()
 
       if (result._state !== 'success') {
-        const msg = result.customerMessage || ''
-        verifyError.value = msg || 'Apple 登录失败，请核对账号信息后重试'
+        verifyError.value = result.customerMessage || 'Apple 登录失败，请核对账号信息后重试'
         verifyResult.value = result
         return null
       }
