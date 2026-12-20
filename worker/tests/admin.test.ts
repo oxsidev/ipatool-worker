@@ -120,7 +120,9 @@ it('lists a legacy asset with a signed install link, serves OTA, and keeps faile
   expect(xml).toContain('A &amp; B')
   expect(await (await request(`/d/${segment}.ipa`)).text()).toBe('ipa')
 
-  const remove = () => request(`/r2/object/${assetId}`, { method: 'DELETE', headers })
+  const remove = () => request(`/r2/object/${assetId}`, {
+    method: 'DELETE', headers: { ...headers, 'X-Confirm-Delete': 'true' },
+  })
   r2.delete.mockRejectedValueOnce(new Error('mock R2 outage'))
   expect((await remove()).status).toBe(502)
   expect(values.has(`asset:${assetId}`)).toBe(true)

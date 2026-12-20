@@ -41,6 +41,8 @@ export interface AssetMetadata {
   sha256?: string
   contentType: string
   uploadedAt: number
+  keep?: boolean
+  expiresAt?: number | null
   r2Key: string
   /** appleId email used to patch */
   email?: string

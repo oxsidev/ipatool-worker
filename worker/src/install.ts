@@ -10,7 +10,7 @@
 // cannot tell "this asset exists" from "your link is wrong".
 
 import type { Env, AssetMetadata } from './types'
-import { ensureCapacity } from './cleanup'
+import { ipaDisposition } from './ipa-filename'
 import { parseLinkSegment, verifyLink } from './links'
 import { ASSET_CACHE_CONTROL, notFound } from './http'
 import { checkRateLimit, clientIdentity } from './ratelimit'
@@ -114,16 +114,6 @@ function buildManifestPlist(meta: {
 `
 }
 
-function sanitizeFilenameSegment(s: string): string {
-  return s.replace(/[^A-Za-z0-9._-]/g, '').slice(0, 80) || 'app'
-}
-
-function canonicalIpaFilename(meta: AssetMetadata): string {
-  const title = sanitizeFilenameSegment(meta.title)
-  const bundleId = sanitizeFilenameSegment(meta.bundleId)
-  return `${title}@${bundleId}.ipa`
-}
-
 function parseRange(header: string, size: number): R2GetOptions | null {
   const match = /^bytes=(\d*)-(\d*)$/.exec(header)
   if (!match || (!match[1] && !match[2]) || size <= 0) return null
@@ -163,7 +153,7 @@ export async function handleManifest(
 export async function handleDownload(
   req: Request,
   env: Env,
-  ctx: ExecutionContext,
+  _ctx: ExecutionContext,
   _url: URL,
   segment: string
 ): Promise<Response> {
@@ -214,7 +204,7 @@ export async function handleDownload(
         'content-type': meta.contentType,
         'content-length': String(meta.size),
         'accept-ranges': 'bytes',
-        'content-disposition': `attachment; filename="${canonicalIpaFilename(meta)}"`,
+        'content-disposition': ipaDisposition(meta),
         'cache-control': ASSET_CACHE_CONTROL,
       },
     })
@@ -223,13 +213,10 @@ export async function handleDownload(
   const headers: Record<string, string> = {
     'content-type': meta.contentType,
     'accept-ranges': 'bytes',
-    'content-disposition': `attachment; filename="${canonicalIpaFilename(meta)}"`,
+    'content-disposition': ipaDisposition(meta),
     'cache-control': ASSET_CACHE_CONTROL,
   }
 
-  ctx.waitUntil(
-    ensureCapacity(env).catch((err) => console.warn('ensureCapacity (post-download) failed:', err))
-  )
   const ranged = (range ? obj.range : undefined) as { offset: number; length?: number } | undefined
   if (ranged) {
     const start = ranged.offset

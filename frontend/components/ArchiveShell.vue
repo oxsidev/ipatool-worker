@@ -31,6 +31,18 @@
         </div>
       </div>
 
+      <form class="retention" @submit.prevent="savePolicy">
+        <label for="ipa-days">新归档保留天数</label>
+        <input id="ipa-days" v-model="policyInput" type="number" min="1" max="3650"
+          placeholder="长期保留" :disabled="busy || loading">
+        <button class="btn" :disabled="busy || loading">保存策略</button>
+        <details>
+          <summary>ⓘ 保留规则</summary>
+          留空即长期保留。策略适用于之后归档的 IPA。单项启用到期时，从确认当天重新计时
+        </details>
+      </form>
+      <p v-if="feedback" role="status">{{ feedback }}</p>
+
       <!-- Batch actions toolbar -->
       <div
         v-if="assets.length && !loadError"
@@ -95,7 +107,7 @@
               版本 {{ a.version }} · {{ formatSize(a.size) }} · <code>{{ a.bundleId }}</code>
             </div>
             <div class="meta-tiny">
-              {{ formatDate(a.uploadedAt) }} · ID {{ a.assetId.slice(0, 8) }}
+              {{ formatDate(a.uploadedAt) }} · {{ a.keep === false && a.expiresAt ? `到期 ${formatDate(a.expiresAt)}` : '长期保留' }}
             </div>
           </div>
           <label class="checkbox-cell">
@@ -108,6 +120,13 @@
             >
           </label>
           <div class="actions">
+            <a class="btn" :href="`/r2/export/${a.assetId}`" @click="feedback = '正在请求导出'">导出 IPA</a>
+            <button
+              v-if="a.keep === false || days !== null"
+              class="btn"
+              :disabled="busy"
+              @click="changeKeep(a)"
+            >{{ a.keep === false ? '长期保留' : '启用到期' }}</button>
             <a
               v-if="a.linkSegment !== null"
               class="btn install"
@@ -144,6 +163,47 @@ const batchDeleting = ref(false)
 const mutationPending = computed(() => batchDeleting.value || deletingId.value !== null)
 const storage = ref(null)
 const selectedIds = ref([])
+const days = ref(null)
+const policyInput = ref('')
+const busy = ref(false)
+const feedback = ref('')
+
+async function savePolicy() {
+  const next = policyInput.value === '' ? null : Number(policyInput.value)
+  if (!confirm(next === null ? '确认之后归档的 IPA 长期保留？' : `确认之后归档的 IPA 保留 ${next} 天？`)) return
+  await updateRetention('/r2/retention', { days: next }, data => {
+    days.value = data.days
+    policyInput.value = data.days ?? ''
+  })
+}
+
+async function changeKeep(asset) {
+  const keep = asset.keep === false
+  if (!confirm(keep ? '确认长期保留这个 IPA？' : `确认这个 IPA 从现在起保留 ${days.value} 天？`)) return
+  await updateRetention(`/r2/keep/${asset.assetId}`, { keep, days: days.value }, data => {
+    asset.keep = data.keep
+    asset.expiresAt = data.expiresAt
+  })
+}
+
+async function updateRetention(url, body, apply) {
+  busy.value = true
+  feedback.value = '正在保存…'
+  try {
+    const { response, data } = await apiFetch(url, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...body, confirm: true }),
+    })
+    if (!response.ok) throw new Error(data?.error)
+    apply(data)
+    feedback.value = '保留设置已保存'
+  } catch (error) {
+    feedback.value = error.message || '保存失败，请重试'
+  } finally {
+    busy.value = false
+  }
+}
 
 /* ── Helpers ── */
 
@@ -214,6 +274,8 @@ async function load() {
     const { response, data } = await apiFetch('/r2/list', { method: 'GET' })
     if (!response.ok || !Array.isArray(data?.assets)) throw new Error()
     assets.value = data.assets
+    days.value = data.retentionDays ?? null
+    policyInput.value = days.value ?? ''
     storage.value = data.storage || null
     const ids = new Set(assets.value.map(asset => asset.assetId))
     selectedIds.value = selectedIds.value.filter(id => ids.has(id))
@@ -238,7 +300,9 @@ async function onDelete(assetId) {
   deletingId.value = assetId
   try {
     if (!await confirmDelete(1)) return
-    const { response, data } = await apiFetch(`/r2/object/${assetId}`, { method: 'DELETE' })
+    const { response, data } = await apiFetch(`/r2/object/${assetId}`, {
+      method: 'DELETE', headers: { 'X-Confirm-Delete': 'true' },
+    })
     if (!response.ok || data?.ok !== true) throw new Error()
     Toast.success('IPA 已删除')
     await load()
@@ -260,7 +324,7 @@ async function onBatchDelete() {
     for (let offset = 0; offset < ids.length; offset += 50) {
       const { response, data } = await apiFetch('/r2/batch', {
         method: 'DELETE',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Confirm-Delete': 'true' },
         body: JSON.stringify({ assetIds: ids.slice(offset, offset + 50) }),
       })
       if (!response.ok || !Number.isInteger(data?.deleted)) throw new Error()
@@ -281,6 +345,25 @@ onActivated(load)
 </script>
 
 <style scoped>
+.retention {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-bottom: 12px;
+}
+.retention input {
+  width: 7em;
+  color: inherit;
+  background: transparent;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  padding: 4px;
+}
+.select-all {
+  flex-direction: row-reverse;
+}
+
 .page {
   display: flex;
   flex-direction: column;
@@ -397,6 +480,7 @@ onActivated(load)
   gap: 12px;
   border: 2px solid transparent;
   transition: border-color 0.15s;
+  overflow-wrap: anywhere;
 }
 .item.selected { border-color: var(--color-primary, #0a84ff); }
 .checkbox-cell { display: flex; align-items: center; cursor: pointer; }
@@ -405,7 +489,13 @@ onActivated(load)
 .title { font-size: 15px; font-weight: 600; margin-bottom: 4px; }
 .meta { font-size: 13px; color: var(--color-text-secondary, #888); }
 .meta-tiny { font-size: 12px; color: var(--color-text-tertiary, #aaa); margin-top: 4px; }
-.actions { display: flex; gap: 8px; flex-shrink: 0; }
+.actions { display: flex; gap: 8px; flex-wrap: wrap; }
+@media (max-width: 600px) {
+  .item { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+  .info { grid-column: 1; grid-row: 1; }
+  .checkbox-cell { grid-column: 2; grid-row: 1; }
+  .actions { grid-column: 1 / -1; }
+}
 .btn {
   padding: 6px 12px;
   border-radius: 6px;

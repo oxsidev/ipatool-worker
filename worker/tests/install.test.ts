@@ -33,6 +33,10 @@ function fakeEnv(store: Store, extra: Partial<Env> = {}): Env {
     },
   }
   const R2: any = {
+    async head(key: string) {
+      const obj = store.objects[key]
+      return obj ? { size: obj.size } : null
+    },
     async get(key: string) {
       const obj = store.objects[key]
       if (!obj) return null
@@ -225,6 +229,10 @@ describe('install routes: download integrity', () => {
     const resp = await handleDownload(new Request(url), env, fakeCtx, url, segment)
     expect(resp.status).toBe(200)
     expect(resp.headers.get('content-length')).toBe('3')
+    const disposition = resp.headers.get('content-disposition')
+    expect(disposition).toContain('filename="TestApp - 1.0.0 - com.test.app.ipa"')
+    const head = await handleDownload(new Request(url, { method: 'HEAD' }), env, fakeCtx, url, segment)
+    expect(head.headers.get('content-disposition')).toBe(disposition)
     expect(resp.headers.get('cache-control')).toBe('private, max-age=300')
     expect(new Uint8Array(await resp.arrayBuffer())).toEqual(body)
   })

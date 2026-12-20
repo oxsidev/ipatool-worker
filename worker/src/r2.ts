@@ -12,7 +12,7 @@
 // swept by cleanup.ts rather than lingering as a truncated IPA.
 
 import type { Env, AssetMetadata } from './types'
-import { ensureCapacity } from './cleanup'
+import { expirationFor, retentionDays } from './retention'
 import {
   StageError,
   buildR2Key,
@@ -310,7 +310,7 @@ export async function handleUploadPart(
 export async function handleUploadComplete(
   req: Request,
   env: Env,
-  ctx: ExecutionContext
+  _ctx: ExecutionContext
 ): Promise<Response> {
   let body: UploadCompleteBody
   try {
@@ -362,6 +362,7 @@ export async function handleUploadComplete(
     )
   }
 
+  const days = await retentionDays(env)
   record.stage = 'completing'
   await saveUploadRecord(env, record)
 
@@ -406,6 +407,8 @@ export async function handleUploadComplete(
     )
   }
 
+  const uploadedAt = Date.now()
+  const expiresAt = expirationFor(days, uploadedAt)
   const metadata: AssetMetadata = {
     bundleId: record.bundleId,
     version: record.version,
@@ -413,7 +416,9 @@ export async function handleUploadComplete(
     size: record.size,
     sha256: body.sha256,
     contentType: body.contentType || record.contentType || 'application/octet-stream',
-    uploadedAt: Date.now(),
+    uploadedAt,
+    keep: expiresAt === null,
+    expiresAt,
     r2Key: key,
     email: body.email || record.email,
     status: 'ready',
@@ -422,10 +427,6 @@ export async function handleUploadComplete(
 
   record.stage = 'ready'
   await saveUploadRecord(env, record)
-
-  // Capacity-driven cleanup: a fresh upload may push storage past the 70%
-  // threshold; run cleanup in the background so the client doesn't wait.
-  ctx.waitUntil(ensureCapacity(env).catch((err) => console.warn('ensureCapacity failed:', err)))
 
   const linkSegment = await buildLinkSegment(env, assetId, Date.now())
   return jsonResponse({ ok: true, assetId, linkSegment, size: record.size, stage: 'ready' })
@@ -494,7 +495,7 @@ export async function handleListAssets(_req: Request, env: Env): Promise<Respons
   assets.sort((a, b) => b.uploadedAt - a.uploadedAt)
 
   const storage = await getStorageUsage(env, assets.length)
-  return jsonResponse({ assets, storage })
+  return jsonResponse({ assets, storage, retentionDays: await retentionDays(env) })
 }
 
 const TOTAL_BYTES = 10 * 1024 * 1024 * 1024 // 10 GB free tier
@@ -559,6 +560,9 @@ export async function handleBatchDelete(req: Request, env: Env): Promise<Respons
   }
 
   const assetIds = body?.assetIds
+  if (req.headers.get('x-confirm-delete') !== 'true') {
+    return jsonResponse({ error: '请确认永久删除 IPA' }, { status: 400 })
+  }
   if (!Array.isArray(assetIds) || assetIds.length === 0 ||
     assetIds.some(id => typeof id !== 'string' || !id)) {
     return jsonResponse({ error: 'assetIds must be a non-empty array' }, { status: 400 })
@@ -608,9 +612,38 @@ async function deleteAsset(env: Env, assetId: string) {
   return null
 }
 
-export async function handleDeleteAsset(_req: Request, env: Env, assetId: string): Promise<Response> {
+export async function handleDeleteAsset(req: Request, env: Env, assetId: string): Promise<Response> {
+  if (req.headers.get('x-confirm-delete') !== 'true') {
+    return jsonResponse({ error: '请确认永久删除 IPA' }, { status: 400 })
+  }
   if (!assetId) return jsonResponse({ error: 'missing assetId' }, { status: 400 })
   const result = await deleteAsset(env, assetId)
   if (result) return jsonResponse({ error: result.error }, { status: result.status })
   return jsonResponse({ ok: true })
+}
+
+export async function handleAssetRetention(req: Request, env: Env, assetId: string): Promise<Response> {
+  const body = await req.json<{ keep?: boolean; days?: number; confirm?: boolean }>().catch(() => null)
+  if (body?.confirm !== true || typeof body.keep !== 'boolean') {
+    return jsonResponse({ error: '请确认保留设置' }, { status: 400 })
+  }
+  const key = `asset:${assetId}`
+  const raw = await env.KV.get(key)
+  if (!raw) return jsonResponse({ error: 'IPA 已不存在' }, { status: 404 })
+  const asset = JSON.parse(raw) as AssetMetadata
+  const days = body.keep ? null : await retentionDays(env)
+  if (!body.keep && (days === null || days !== body.days)) {
+    return jsonResponse({ error: '保留策略已变化，请刷新后重新确认' }, { status: 409 })
+  }
+  const expiresAt = expirationFor(days, Date.now())
+  await env.KV.put(key, JSON.stringify({ ...asset, keep: body.keep, expiresAt }))
+  return jsonResponse({ keep: body.keep, expiresAt })
+}
+
+export async function handleAssetExport(req: Request, env: Env, assetId: string): Promise<Response> {
+  if (!await env.KV.get(`asset:${assetId}`)) {
+    return jsonResponse({ error: 'IPA 已不存在' }, { status: 404 })
+  }
+  const segment = await buildLinkSegment(env, assetId, Date.now())
+  return Response.redirect(new URL(`/d/${segment}.ipa`, req.url), 302)
 }
