@@ -10,7 +10,7 @@
 // cannot tell "this asset exists" from "your link is wrong".
 
 import type { Env, AssetMetadata } from './types'
-import { ensureCapacity } from './cleanup'
+import { ipaDisposition } from './ipa-filename'
 import { buildLinkSegment, parseLinkSegment, verifyLink } from './links'
 import { ASSET_CACHE_CONTROL, notFound } from './http'
 import { checkRateLimit, clientIdentity } from './ratelimit'
@@ -126,16 +126,6 @@ function buildManifestPlist(meta: {
 `
 }
 
-function sanitizeFilenameSegment(s: string): string {
-  return s.replace(/[^A-Za-z0-9._-]/g, '').slice(0, 80) || 'app'
-}
-
-function canonicalIpaFilename(meta: AssetMetadata): string {
-  const title = sanitizeFilenameSegment(meta.title)
-  const bundleId = sanitizeFilenameSegment(meta.bundleId)
-  return `${title}@${bundleId}.ipa`
-}
-
 function parseRange(header: string | null): R2GetOptions | null {
   if (!header) return null
   const m = header.match(/^bytes=(\d+)-(\d*)$/)
@@ -179,20 +169,13 @@ export async function handleManifest(
 export async function handleDownload(
   req: Request,
   env: Env,
-  ctx: ExecutionContext,
+  _ctx: ExecutionContext,
   _url: URL,
   segment: string
 ): Promise<Response> {
   const resolved = await resolveOr404(req, env, segment)
   if (resolved instanceof Response) return resolved
   const { meta } = resolved
-
-  // Treat the start of an OTA download as "the user is installing this app
-  // now". Schedule a background capacity check so storage stays below the
-  // 70% threshold without blocking the install.
-  ctx.waitUntil(
-    ensureCapacity(env).catch((err) => console.warn('ensureCapacity (post-download) failed:', err))
-  )
 
   const r2Opts = parseRange(req.headers.get('range')) ?? {}
   let obj: R2ObjectBody | null = null
@@ -227,7 +210,7 @@ export async function handleDownload(
         'content-type': meta.contentType,
         'content-length': String(meta.size),
         'accept-ranges': 'bytes',
-        'content-disposition': `attachment; filename="${canonicalIpaFilename(meta)}"`,
+        'content-disposition': ipaDisposition(meta),
         'cache-control': ASSET_CACHE_CONTROL,
       },
     })
@@ -236,7 +219,7 @@ export async function handleDownload(
   const headers: Record<string, string> = {
     'content-type': meta.contentType,
     'accept-ranges': 'bytes',
-    'content-disposition': `attachment; filename="${canonicalIpaFilename(meta)}"`,
+    'content-disposition': ipaDisposition(meta),
     'cache-control': ASSET_CACHE_CONTROL,
   }
 

@@ -15,7 +15,7 @@ import {
   ensureInitialized,
 } from '../utils/credentials.js'
 import { Store } from '../utils/appleApi.js'
-import { loginFailureText } from '../utils/loginFailureDetail.js'
+import { describeLoginFailure, loginFailureText } from '../utils/loginFailureDetail.js'
 import { identifyStoreRegion } from '../utils/regionIdentity.js'
 
 // -- module-level singleton state --
@@ -77,6 +77,9 @@ export function useAppleAccountManager() {
 
   /**
    * Verify Apple ID + optional MFA, save credentials to IndexedDB.
+   *
+   * `login` is the handle from useAppleLoginRetry(): its `signal` reaches the
+   * Apple requests so cancelling the dialog actually stops the login.
    */
   async function verifyAndAddAccount(email, password, mfa, login) {
     verifying.value = true
@@ -85,11 +88,16 @@ export function useAppleAccountManager() {
 
     try {
       const store = new Store()
-      const result = await store.authenticate(email, password, mfa || '', login)
+      const result = await store.authenticate(email, password, mfa || '', {
+        signal: login?.signal,
+      })
       login?.signal?.throwIfAborted()
 
       if (result._state !== 'success') {
-        verifyError.value = loginFailureText(result)
+        const detail = describeLoginFailure(result)
+        verifyError.value = detail.kind === 'unknown'
+          ? (result.customerMessage || 'Apple 登录失败，请核对账号信息后重试').replace(/[。.!！]+$/, '')
+          : loginFailureText(result)
         verifyResult.value = result
         return null
       }

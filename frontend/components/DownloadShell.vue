@@ -49,6 +49,19 @@
         >
           {{ searchError }}
         </p>
+        <details class="ipa-favorites">
+          <summary>收藏（{{ favorites.length }}）</summary>
+          <p v-if="!favorites.length">还没有收藏</p>
+          <ul v-else>
+            <li v-for="item in favorites" :key="JSON.stringify([item.trackId, item.versionId])">
+              <MobileButton :disabled="checkingFavorite || downloading" @click="openFavorite(item)">
+                {{ item.trackName }}{{ item.versionId ? ` · 版本 ID ${item.versionId}` : '' }}
+              </MobileButton>
+              <MobileButton @click="saveFavorite(item, item.versionId)">取消收藏</MobileButton>
+            </li>
+          </ul>
+        </details>
+        <p v-if="favoriteFeedback" role="status">{{ favoriteFeedback }}</p>
         <!-- 搜索结果计数 -->
         <p
           v-if="searchResults.length > 0 && !searching"
@@ -162,8 +175,22 @@
               <!-- 版本选择 — 与自托管版一致 -->
               <VersionSelectList
                 :app="selectedApp"
+                :preset-version-id="favoriteVersionId"
                 @version-change="onVersionChange"
               />
+
+              <div class="favorite-actions">
+                <MobileButton @click="saveFavorite(selectedApp)">
+                  {{ hasFavorite(selectedApp) ? '取消收藏应用' : '收藏应用' }}
+                </MobileButton>
+                <MobileButton
+                  v-if="selectedVersionId"
+                  @click="saveFavorite(selectedApp, selectedVersionId)"
+                >
+                  {{ hasFavorite(selectedApp, selectedVersionId) ? '取消收藏版本' : '收藏此版本' }}
+                </MobileButton>
+              </div>
+              <p v-if="favoriteFeedback" role="status">{{ favoriteFeedback }}</p>
 
               <p
                 v-if="!selectedAccount && accountManager.accounts.value.length === 0"
@@ -313,6 +340,8 @@ import {
   clearDownloadHistory,
   listDownloadHistory,
 } from '../utils/downloadHistory.js'
+import { readFavorites, sameFavorite, toggleFavorite } from '../utils/ipaFavorites.js'
+import { appleAvailability, availabilityHint, catalogAvailability } from '../utils/appAvailability.js'
 
 defineEmits(['navigate-settings'])
 
@@ -346,6 +375,57 @@ const searchQuery = ref('')
 const searching = ref(false)
 const searchError = ref('')
 const searchResults = ref([])
+
+const favorites = ref(readFavorites(window.localStorage))
+const favoriteFeedback = ref('')
+const checkingFavorite = ref(false)
+const favoriteVersionId = ref('')
+
+function hasFavorite(app, versionId = '') {
+  return favorites.value.some(item => sameFavorite(item, { trackId: app.trackId, versionId }))
+}
+
+function saveFavorite(app, versionId = '') {
+  const removing = hasFavorite(app, versionId)
+  try {
+    favorites.value = toggleFavorite(window.localStorage, favorites.value, app, versionId)
+    favoriteFeedback.value = removing ? '已取消收藏' : '已收藏'
+  } catch {
+    favoriteFeedback.value = '无法保存收藏，请检查浏览器存储设置'
+  }
+}
+
+async function openFavorite(item) {
+  const region = currentRegion.value
+  const account = selectedAccount.value
+  if (!account || !accountManager.unlocked.value) {
+    favoriteFeedback.value = '请先解锁并选择 Apple 账号'
+    return
+  }
+  if (catalogRequests(region).length !== 1) {
+    favoriteFeedback.value = '账号地区未识别，已停止查询'
+    return
+  }
+  checkingFavorite.value = true
+  favoriteFeedback.value = `正在查询 ${formatRegionLabel(region)} App Store…`
+  try {
+    const results = await lookupApp(item.trackId, region)
+    if (account !== selectedAccount.value || region !== currentRegion.value) {
+      favoriteFeedback.value = '账号地区已变化，请重新打开收藏'
+      return
+    }
+    const match = results.filter(app => String(app.trackId) === item.trackId)
+    if (catalogAvailability(match, true) === 'unavailable') {
+      favoriteFeedback.value = availabilityHint(region)
+      return
+    }
+    selectApp(match[0], item.versionId)
+  } catch {
+    favoriteFeedback.value = 'Apple 查询失败，请稍后重试'
+  } finally {
+    checkingFavorite.value = false
+  }
+}
 
 // 构建 accountRegions 供 AccountSelector 显示
 const accountRegionsMap = reactive({})
@@ -466,13 +546,21 @@ async function doSearch(term) {
   }
   searching.value = true
   searchResults.value = []
+  const country = requests[0].country
   try {
-    const country = requests[0].country
     const rows = /^\d+$/.test(term)
       ? await lookupApp(term, country)
       : await searchApps(term, country, 12)
     if (token !== searchToken) return
     searchResults.value = (rows || []).map((app) => ({ ...app, storeRegion: country }))
+    if (/^\d+$/.test(term)) {
+      const known = favorites.value.some(item => item.trackId === term)
+      const availability = catalogAvailability(rows, known)
+      if (availability === 'unavailable') searchError.value = availabilityHint(country)
+      if (availability === 'not-found') {
+        searchError.value = `当前地区（${formatRegionLabel(country)}）未找到该 App ID，请核对 ID 和账号地区`
+      }
+    }
   } catch (e) {
     if (token !== searchToken) return
     searchError.value = (e.message || 'Apple 搜索失败，请稍后重试').replace(/[。.!！]+$/, '')
@@ -482,7 +570,10 @@ async function doSearch(term) {
   }
 }
 
-function selectApp(app) {
+function selectApp(app, versionId = '') {
+  favoriteFeedback.value = ''
+  favoriteVersionId.value = versionId
+  selectedVersionId.value = versionId
   selectedApp.value = app
   downloadResult.value = null
   downloadError.value = ''
@@ -574,7 +665,11 @@ async function checkPurchase() {
       result = await store.downloadProduct(
         String(selectedApp.value.trackId),
         selectedVersionId.value || undefined,
-        { dsPersonId: creds.dsPersonId, passwordToken: creds.passwordToken },
+        {
+          dsPersonId: creds.dsPersonId,
+          passwordToken: creds.passwordToken,
+          region: creds.region || currentRegion.value,
+        },
       )
     } catch (error) {
       result = {
@@ -644,6 +739,7 @@ async function startDownload() {
       savedAuth: creds.dsPersonId && creds.passwordToken ? {
         dsPersonId: creds.dsPersonId,
         passwordToken: creds.passwordToken,
+        region: creds.region || currentRegion.value,
       } : null,
       onAuthUpdated: async (newAuth) => {
         try {
@@ -674,22 +770,35 @@ async function startDownload() {
     rememberOutcome('purchased')
   } catch (e) {
     const status = e.appleResult ? classifyPurchaseStatus(e.appleResult) : null
+    // In the download chain 2034 is a dead session, even though a bare 2034
+    // answers "已购买" on the read-only purchase check.
+    const view = e.purchaseState === 'session-expired' && (!status || status.state === 'purchased')
+      ? classifyPurchaseStatus({
+          failureType: '2042',
+          customerMessage: e.appleResult?.customerMessage || e.message || '登录状态已失效',
+        })
+      : status
     if (login.signal.aborted) {
       showProgress.value = false
       downloadError.value = '已取消 Apple 登录'
       historyResult = 'cancelled'
-    } else if (status && status.state !== 'purchased' && (e.purchaseState || e.purchaseRequired)) {
-      purchaseView.value = status
-      purchaseRequired.value = status.state === 'not-purchased'
-      purchasePhase.value = status.state === 'unknown' || status.state === 'session-expired' ? 'error' : 'success'
-      rememberOutcome(status.state)
-      historyResult = status.state === 'not-purchased' || status.state === 'session-expired' || status.state === 'unknown'
-        ? status.state
+    } else if (['authorize', 'download-url'].includes(e.stage) && appleAvailability(e.appleResult) === 'unavailable') {
+      downloadErrorStage.value = e.stageLabel || ''
+      downloadError.value = availabilityHint(currentRegion.value || '未识别')
+      progressStage.value = `${downloadErrorStage.value || '下载'}失败`
+      historyResult = 'failed'
+    } else if (view && view.state !== 'purchased' && (e.purchaseState || e.purchaseRequired)) {
+      purchaseView.value = view
+      purchaseRequired.value = view.state === 'not-purchased'
+      purchasePhase.value = view.state === 'unknown' || view.state === 'session-expired' ? 'error' : 'success'
+      rememberOutcome(view.state)
+      historyResult = view.state === 'not-purchased' || view.state === 'session-expired' || view.state === 'unknown'
+        ? view.state
         : 'failed'
       downloadError.value = ''
       downloadErrorStage.value = ''
       progressStage.value = `${e.stageLabel || '下载'}失败`
-    } else if (e.stage === 'authorize') {
+    } else if (e.stage === 'authorize' || e.appleResult?.needsMfa || e.appleResult?.loginFailure === 'mfa') {
       downloadErrorStage.value = e.stageLabel || ''
       const source = e.appleResult || { customerMessage: e.message }
       const detail = describeLoginFailure(source)
@@ -713,6 +822,17 @@ async function startDownload() {
 </script>
 
 <style scoped>
+.ipa-favorites {
+  margin-block: 12px;
+}
+.ipa-favorites li,
+.favorite-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-block: 8px;
+}
+
 .home-page {
   flex: 1;
   min-height: 0;

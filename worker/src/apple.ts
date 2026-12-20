@@ -155,21 +155,45 @@ export async function handleAppleProxy(req: Request, env: Env, sessionId?: strin
   }
 
   // For HEAD/GET requests to CDN, follow redirects automatically.
-  // POST/PUT keep manual redirect to let caller handle auth redirects.
+  // POST/PUT cannot: fetch would either drop the body or change the method, and
+  // Apple's sign-in redirects must be replayed as the same signed POST. Those
+  // are followed below by hand, with the signature recomputed per hop.
   const redirectMode = (method === 'GET' || method === 'HEAD') ? 'follow' : 'manual'
+  // Apple answers the bare `/auth/v1/native/fast` path with a 301 that carries
+  // no Location at all; the slashed form answers normally. Following that empty
+  // redirect is what made every login end in a redirect error.
+  const MAX_REDIRECTS = 4
 
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), 8_000)
   let upstream: Response
   let buf: Uint8Array
+  let finalUrl = target.toString()
   try {
-    upstream = await fetch(target.toString(), {
+    upstream = await fetch(finalUrl, {
       method,
       headers,
       body: signedBody ?? (bodyBytes && toArrayBuffer(bodyBytes)),
       redirect: redirectMode,
       signal: controller.signal,
     })
+    for (let hop = 0; hop < MAX_REDIRECTS; hop++) {
+      const location = upstream.headers.get('location')
+      if (upstream.status < 300 || upstream.status >= 400 || redirectMode === 'follow' || !location) break
+      const next = isHttpsAppleUrl(new URL(location, finalUrl).toString(), allowlist)
+      if (!next) break
+      await upstream.body?.cancel()
+      // The signature covers the body, which is unchanged by a redirect, so the
+      // same header stays valid for every hop.
+      finalUrl = next.toString()
+      upstream = await fetch(finalUrl, {
+        method,
+        headers,
+        body: signedBody ?? (bodyBytes && toArrayBuffer(bodyBytes)),
+        redirect: redirectMode,
+        signal: controller.signal,
+      })
+    }
     buf = new Uint8Array(await upstream.arrayBuffer())
   } catch {
     const code = controller.signal.aborted ? 'timeout' : 'network'
@@ -185,6 +209,6 @@ export async function handleAppleProxy(req: Request, env: Env, sessionId?: strin
     status: upstream.status,
     headers: upstreamHeaders,
     body: toBase64(buf),
-    finalUrl: target.toString(),
+    finalUrl,
   })
 }

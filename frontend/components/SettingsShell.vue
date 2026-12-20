@@ -282,7 +282,7 @@ import {
 } from '../utils/credentials.js'
 import { Store } from '../utils/appleApi.js'
 import { Toast } from './MobileToast.vue'
-import { loginFailureText } from '../utils/loginFailureDetail.js'
+import { describeLoginFailure, loginFailureText } from '../utils/loginFailureDetail.js'
 import { identifyStoreRegion, formatRegionLabel } from '../utils/regionIdentity.js'
 import {
   forgetDefaultAccount,
@@ -390,17 +390,27 @@ async function onAddAccount() {
   addForm.verifying = true
   try {
     const store = new Store()
-    const result = await store.authenticate(addForm.email, addForm.password, addForm.mfa || '', login)
+    const result = await store.authenticate(addForm.email, addForm.password, addForm.mfa || '', {
+      signal: login.signal,
+    })
 
     login.signal.throwIfAborted()
     if (result._state !== 'success') {
+      // `-5000` is a credentials answer, not a code prompt. Only Apple's
+      // needsMfa flag (or the classified mfa kind) opens the code field.
+      const detail = describeLoginFailure(result)
       const detailText = loginFailureText(result)
-      if (result.failureType === '-5000' || result.failureType === -5000 || /验证码|mfa|verification/i.test(detailText)) {
+      if (result.needsMfa || detail.kind === 'mfa') {
         addForm.needsMfa = true
+        addForm.error = addForm.mfa && addForm.mfa.trim() !== ''
+          ? '需要验证码：验证码不正确，请核对受信任设备上的新验证码后重新提交'
+          : '需要验证码：此账号需要二次验证码，Apple 已将验证码推送至您的受信任设备，请输入后点击“验证并添加”'
+      } else if (detail.kind === 'unknown') {
+        addForm.error = (result.customerMessage || 'Apple 登录失败，请核对账号信息后重试')
+          .replace(/[。.!！]+$/, '')
+      } else {
+        addForm.error = detailText
       }
-      addForm.error = addForm.mfa.trim() && /验证码/.test(detailText)
-        ? '需要验证码：验证码不正确，请核对受信任设备上的新验证码后重新提交'
-        : detailText
       return
     }
 
@@ -420,7 +430,9 @@ async function onAddAccount() {
     await refreshAccounts()
     Toast.success('Apple 账号已添加')
   } catch (e) {
-    addForm.error = login.signal.aborted ? '已取消 Apple 登录' : (e.message || '验证失败').replace(/[。.!！]+$/, '')
+    addForm.error = login.signal.aborted
+      ? '已取消 Apple 登录'
+      : (e.message || '验证失败').replace(/[。.!！]+$/, '')
   } finally {
     addForm.verifying = false
   }
