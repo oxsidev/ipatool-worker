@@ -35,13 +35,25 @@ function openDb() {
       }
       // v1→v2: no structural change, we just add exportedKey to existing meta
     }
-    req.onsuccess = () => resolve(req.result)
-    req.onerror = () => reject(req.error)
+    const fail = (error) => {
+      clearTimeout(timer)
+      reject(error)
+    }
+    const timer = setTimeout(() => fail(new Error('浏览器凭据存储打开超时')), 10_000)
+    req.onblocked = () => fail(new Error('浏览器凭据存储被其他页面占用'))
+    req.onsuccess = () => {
+      clearTimeout(timer)
+      resolve(req.result)
+      // A late open after rejection must not block a future schema upgrade.
+      if (_dbPromise !== pending) req.result.close()
+    }
+    req.onerror = () => fail(req.error)
   }).catch(error => {
     _dbPromise = null
     throw error
   })
-  return _dbPromise
+  const pending = _dbPromise
+  return pending
 }
 
 function txStore(db, name, mode) {
@@ -229,31 +241,43 @@ export async function saveAppleAccount({ email, password, dsPersonId, passwordTo
 export async function loadAppleAccount(email) {
   const key = ensureKey()
   const db = await openDb()
-  return new Promise((resolve, reject) => {
-    const req = txStore(db, STORE_APPLE, 'readonly').get(email)
-    req.onsuccess = async () => {
-      if (!req.result) {
-        resolve(null)
-        return
+  let timer
+  try {
+    return await new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('浏览器凭据读取超时')), 10_000)
+      const req = txStore(db, STORE_APPLE, 'readonly').get(email)
+      req.onsuccess = async () => {
+        if (!req.result) {
+          resolve(null)
+          return
+        }
+        try {
+          const pt = await decryptBytes(key, req.result.ct, req.result.iv)
+          resolve({ email, ...JSON.parse(new TextDecoder().decode(pt)) })
+        } catch (error) {
+          reject(error)
+        }
       }
-      try {
-        const pt = await decryptBytes(key, req.result.ct, req.result.iv)
-        resolve({ email, ...JSON.parse(new TextDecoder().decode(pt)) })
-      } catch (e) {
-        reject(e)
-      }
-    }
-    req.onerror = () => reject(req.error)
-  })
+      req.onerror = () => reject(req.error)
+    })
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 export async function listAppleAccounts() {
   const db = await openDb()
-  return new Promise((resolve, reject) => {
-    const req = txStore(db, STORE_APPLE, 'readonly').getAllKeys()
-    req.onsuccess = () => resolve(req.result || [])
-    req.onerror = () => reject(req.error)
-  })
+  let timer
+  try {
+    return await new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('浏览器账号列表读取超时')), 10_000)
+      const req = txStore(db, STORE_APPLE, 'readonly').getAllKeys()
+      req.onsuccess = () => resolve(req.result || [])
+      req.onerror = () => reject(req.error)
+    })
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 export async function deleteAppleAccount(email) {

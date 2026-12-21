@@ -1,4 +1,4 @@
-import { failureText } from './appleLoginState.js'
+import { failureCode, failureText } from './appleLoginState.js'
 import { classifyAppleLoginFailure } from './appleLoginRetry.js'
 
 // Outer copy for login failures. Retry policy stays in appleLoginRetry.js;
@@ -57,7 +57,7 @@ function isRegionMismatch(text) {
 }
 
 function isExpired(text) {
-  return /2042|session expired|password token|登录已过期|登录失效|授权已失效|sign in to the itunes store|sign-in required|未登录或登录已过期/i.test(text)
+  return /2034|2042|session expired|password token|登录已过期|登录失效|授权已失效|sign in to the itunes store|sign-in required|未登录或登录已过期/i.test(text)
 }
 
 export function describeLoginFailure(input = {}) {
@@ -82,4 +82,19 @@ export function describeLoginFailure(input = {}) {
 export function loginFailureText(input) {
   const detail = describeLoginFailure(input)
   return `${detail.title}：${detail.message}，${detail.nextStep}`
+}
+
+export function appleDiagnostic(input, transport = input) {
+  const numericCode = failureCode(input)
+  const status = input?.httpStatus ?? transport?.status ?? input?.status
+  const marker = ['ParseError', 'EmptyResponse', 'RedirectError', 'SapSigningError', 'MissingCredentials']
+    .includes(numericCode) ? numericCode
+    : ['timeout', 'network', 'rate_limit', 'auth'].includes(transport?.code) ? transport.code
+    : describeLoginFailure(input ?? transport).kind
+  return [
+    Number.isInteger(status) && status >= 100 && status <= 599 ? `HTTP ${status}` : 'HTTP —',
+    /^-?\d{1,10}$/.test(numericCode) ? `Apple ${numericCode}` : 'Apple —',
+    marker,
+    ...(['商店登录主机', '原生登录主机'].includes(input?.targetHost) ? [input.targetHost] : []),
+  ].join('，')
 }

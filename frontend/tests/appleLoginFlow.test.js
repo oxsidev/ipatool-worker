@@ -159,7 +159,7 @@ function recordingStorage(t) {
 //    a failure, and a wrong password never opens the code step.
 // ---------------------------------------------------------------------------
 
-test('proxy plist opens the code step, counts a rejected code and completes with a session', async (t) => {
+test('proxy plist opens the code step, handles a renewed challenge and completes with a session', async (t) => {
   noDocument(t)
   let posts = 0
   const calls = stubFetch(t, (payload) => {
@@ -177,6 +177,7 @@ test('proxy plist opens the code step, counts a rejected code and completes with
   state = await submitLogin(state, { ...options, code: '000001' })
   assert.equal(state.step, LOGIN_STEPS.code)
   assert.equal(state.codeAttempts, 1)
+  assert.match(state.error, /再次要求验证码.*Apple -1007/)
   assert.equal(state.auth, null)
   state = await submitLogin(state, { ...options, code: '000002' })
   assert.equal(state.step, LOGIN_STEPS.done)
@@ -300,7 +301,7 @@ test('step two with a valid code finishes and returns the session tokens', async
 test('a wrong code stays in step two for a bounded number of tries, then restarts', async () => {
   const store = {
     authenticate: async (_email, _password, code) => (
-      code ? { failureType: '-1006', customerMessage: 'Enter the verification code.' } : { failureType: '', customerMessage: 'MZFinance.BadLogin.Configurator_message' }
+      code ? { failureType: '-1006', customerMessage: 'Invalid verification code.' } : { failureType: '', customerMessage: 'MZFinance.BadLogin.Configurator_message' }
     ),
   }
   let state = { ...initialLoginState(), email: 'user@example.com' }
@@ -413,4 +414,68 @@ test('the password and the code never reach draft or persistent storage', async 
   assert.deepEqual(storage.writes, [])
   const serialized = JSON.stringify(state)
   assert.doesNotMatch(serialized, /app-specific-pass|654321/)
+})
+
+test('password-step errors display safe diagnostic fields without raw Apple text', async () => {
+  const next = await submitLogin(initialLoginState(), {
+    store: { authenticate: async () => ({
+      failureType: '-12345', httpStatus: 200, customerMessage: 'private upstream text',
+    }) },
+  })
+  assert.equal(next.step, LOGIN_STEPS.failed)
+  assert.match(next.error, /密码步骤.*HTTP 200.*-12345/)
+  assert.doesNotMatch(next.error, /private upstream text/)
+})
+
+test('transport errors carry the verification step and HTTP status', async () => {
+  const next = await submitLogin({
+    ...initialLoginState(), step: LOGIN_STEPS.code, challengeActive: true,
+  }, {
+    code: '123456',
+    store: { authenticate: async () => { throw Object.assign(new Error('private upstream text'), { status: 403 }) } },
+  })
+  assert.match(next.error, /验证码步骤.*HTTP 403/)
+  assert.doesNotMatch(next.error, /private upstream text/)
+})
+
+test('mocked proxy responses always produce a code prompt or a diagnostic', async (t) => {
+  noDocument(t)
+  const plist = (fields) => `<plist><dict>${fields}</dict></plist>`
+  const challenge = [
+    BAD_LOGIN_PROMPT,
+    plist('<key>message</key><string>mzfinance.badlogin.configurator.message</string>'),
+    plist('<key>dialog</key><dict><key>title</key><string>MZFinance.BadLogin.Configurator_message</string></dict>'),
+    plist('<key>metrics</key><dict><key>messageCode</key><string>MZFinance.BadLogin.Configurator_message</string></dict>'),
+    ...[-1006, -1007, -22938, -20101].map(code => plist(`<key>failureType</key><integer>${code}</integer>`)),
+  ]
+  const cases = [
+    ...challenge.map(body => ({ body, step: LOGIN_STEPS.code })),
+    ...[-5000, 2034, 2042].map(code => ({
+      code, body: plist(`<key>failureType</key><integer>${code}</integer>`),
+    })),
+    { status: 403, body: 'forbidden' },
+    { status: 429, headers: { 'retry-after': '60' }, body: '' },
+    { status: 204, body: '', marker: 'EmptyResponse' },
+    { body: '<html>gateway error</html>', marker: 'ParseError' },
+    { status: 302, body: '', marker: 'RedirectError' },
+  ]
+  for (const { body, status = 200, headers, step = LOGIN_STEPS.failed, code, marker } of cases) {
+    const mock = t.mock.method(globalThis, 'fetch', async (_url, init) => {
+      const request = JSON.parse(init.body)
+      return request.method === 'GET' ? proxyReply(BAG) : proxyReply(body, { status, headers })
+    })
+    try {
+      const state = await submitLogin(initialLoginState(), { password: 'synthetic' })
+      assert.equal(state.step, step)
+      if (step === LOGIN_STEPS.code) {
+        assert.equal(mock.mock.callCount(), 2)
+      } else {
+        assert.match(state.error, new RegExp(`密码步骤.*HTTP ${status}`))
+        if (code) assert.ok(state.error.includes(`Apple ${code}`))
+        if (marker) assert.ok(state.error.includes(marker))
+      }
+    } finally {
+      mock.mock.restore()
+    }
+  }
 })

@@ -248,11 +248,13 @@ test('a download that needs a first login pauses for the code and resumes', asyn
   })
 
   const prompts = []
-  await runPipeline({
+  const updates = []
+  const result = await runPipeline({
     email: 'user@example.com',
     applePassword: 'secret',
     appIdentifier: '414478124',
     savedAuth: null,
+    onAuthUpdated: auth => updates.push(auth),
     onStage,
     onAuthRequired: async (info) => {
       prompts.push(info)
@@ -262,6 +264,10 @@ test('a download that needs a first login pauses for the code and resumes', asyn
 
   assert.equal(prompts.length, 1)
   assert.equal(prompts[0].reason, 'login')
+  assert.equal(updates.length, 1)
+  assert.ok(updates[0].passwordToken)
+  assert.ok(result.itmsServicesUrl)
+  assert.equal(calls.filter(call => call.kind === 'bag').length, 1)
   // Step one is attempt 4, step two is attempt 2 carrying the code.
   assert.equal(authSteps.length, 1)
   assert.match(authSteps[0], /<key>attempt<\/key><string>2<\/string>/)
@@ -375,6 +381,7 @@ for (const endpoint of ['buy', 'download']) {
       const kind = kindOf(payload.url, body)
       if (kind === 'bag') return { kind, plist: BAG }
       if (kind === 'auth-code') return { kind, plist: AUTH_OK }
+      if (kind === 'auth-password') return { kind, plist: MFA_CHALLENGE }
       const repeated = calls.some((call) => call.kind === kind)
       if (kind === endpoint && repeated) assert.equal(payload.headers['X-Token'], 'token-new')
       if (kind === endpoint && !repeated) {
@@ -404,6 +411,7 @@ for (const endpoint of ['buy', 'download']) {
     assert.equal(prompts, 1)
     assert.equal(saved[0].passwordToken, 'token-new')
     assert.equal(calls.filter((call) => call.kind === endpoint).length, 2)
+    assert.ok(calls.findIndex((call) => call.kind === 'auth-password') < calls.findIndex((call) => call.kind === 'auth-code'))
     assert.equal(calls.filter((call) => call.kind === 'auth-code').length, 1)
   })
 }
@@ -422,11 +430,11 @@ for (const cancel of [false, true]) {
       savedAuth: { dsPersonId: '1', passwordToken: 'stale', region: 'CN' },
       onAuthRequired: async ({ attempts, error }) => {
         prompts.push(attempts)
-        if (attempts) assert.match(error, /不正确/)
+        if (attempts) assert.match(error, /再次要求验证码/)
         return cancel && attempts ? '' : '000001'
       },
       onAuthUpdated: () => assert.fail('a rejected code cannot update the session'),
-    }), cancel ? { cancelled: true } : /连续输错 3 次/)
+    }), cancel ? { cancelled: true } : /验证已尝试 3 次/)
     assert.deepEqual(prompts, cancel ? [0, 1] : [0, 1, 2])
     assert.equal(calls.filter((call) => call.kind === 'buy').length, 1)
   })

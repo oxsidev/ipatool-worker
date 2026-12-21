@@ -15,7 +15,7 @@
 
 import { Store } from './appleApi.js'
 import { classifyAppleLoginState, LOGIN_STATES } from './appleLoginState.js'
-import { describeLoginFailure, loginFailureText } from './loginFailureDetail.js'
+import { appleDiagnostic, describeLoginFailure, loginFailureText } from './loginFailureDetail.js'
 import {
   MAX_LOGIN_RETRIES,
   classifyAppleLoginFailure,
@@ -75,28 +75,26 @@ export function codeStep(state, error) {
   })
 }
 
-function failureStep(state, result, nextStep) {
+function failureStep(state, result, phase) {
   const detail = describeLoginFailure(result)
-  const message = detail.kind === 'unknown'
-    ? String(result?.customerMessage || 'Apple 登录失败，请核对账号信息后重试').replace(/[。.!！]+$/, '')
-    : loginFailureText(result)
+  const message = result?.loginDiagnostic || loginFailureText(result)
   return finished(state, {
     step: LOGIN_STEPS.failed,
     challengeActive: false,
     state: detail.kind,
-    error: [message, nextStep].filter(Boolean).join('，'),
+    error: `Apple ${phase}失败：${message}（${appleDiagnostic(result)}）`,
     retryable: ['temporary', 'rate-limit'].includes(detail.kind) || Boolean(result?.network),
     detail,
   })
 }
 
-function expiredChallenge(state) {
+function expiredChallenge(state, result) {
   return {
     ...initialLoginState(),
     step: LOGIN_STEPS.failed,
     email: state.email,
     state: LOGIN_STATES.mfaRequired,
-    error: `验证码已连续输错 ${MAX_CODE_ATTEMPTS} 次，请从第一步重新输入账号和密码，Apple 会推送新的验证码`,
+    error: `验证码验证已尝试 ${MAX_CODE_ATTEMPTS} 次，请从第一步重新输入账号和密码，Apple 会推送新的验证码${result ? `（${appleDiagnostic(result)}）` : ''}`,
     retryable: false,
     detail: null,
   }
@@ -123,16 +121,15 @@ export async function submitLogin(state, { store = new Store(), password, code =
     step: inCodeStep ? LOGIN_STEPS.code : LOGIN_STEPS.credentials,
   }
 
+  const phase = inCodeStep ? '验证码步骤' : '密码步骤'
   try {
-    const result = await retryTransientAppleLogin(
-      () => store.authenticate(next.email, password, currentCode, { signal }),
-      { signal, onRetry, sleep, now },
-    )
+    const attempt = () => store.authenticate(next.email, password, currentCode, { signal })
+    const result = inCodeStep ? await attempt() : await retryTransientAppleLogin(attempt, { signal, onRetry, sleep, now })
     signal?.throwIfAborted()
 
     const outcome = result?._state === 'success'
       ? LOGIN_STATES.authenticated
-      : classifyAppleLoginState(result)
+      : classifyAppleLoginState(result, { hasMfa: inCodeStep })
 
     if (outcome === LOGIN_STATES.authenticated) {
       return finished(next, {
@@ -146,36 +143,23 @@ export async function submitLogin(state, { store = new Store(), password, code =
       })
     }
 
-    // A rejected code keeps the challenge open. Apple shows both "code wrong"
-    // (-1006 again) and a plain numberless bad-login prompt for this case, so
-    // any verification challenge after a code was sent counts as one attempt.
     const attempts = inCodeStep ? next.codeAttempts + 1 : 0
     const codeState = { ...next, codeAttempts: attempts }
 
-    if (outcome === LOGIN_STATES.mfaRequired) {
-      if (inCodeStep && attempts >= MAX_CODE_ATTEMPTS) return expiredChallenge(codeState)
-      return codeStep(
-        codeState,
-        inCodeStep ? `验证码不正确或已过期，还可再试 ${MAX_CODE_ATTEMPTS - attempts} 次` : '',
-      )
+    if (outcome === LOGIN_STATES.mfaRequired || (inCodeStep && outcome === LOGIN_STATES.codeRejected)) {
+      if (inCodeStep && attempts >= MAX_CODE_ATTEMPTS) return expiredChallenge(codeState, result)
+      const message = outcome === LOGIN_STATES.codeRejected
+        ? '验证码不正确或已过期'
+        : 'Apple 再次要求验证码'
+      return codeStep(codeState, inCodeStep
+        ? `${message}，还可再试 ${MAX_CODE_ATTEMPTS - attempts} 次（${appleDiagnostic(result)}）`
+        : '')
     }
 
-    return failureStep(codeState, result, '')
+    return failureStep(codeState, result, phase)
   } catch (error) {
     if (signal?.aborted) throw error
-    // A dropped connection sends the user back to step one: the challenge from
-    // the previous attempt is spent and Apple may already have invalidated it.
-    return {
-      ...initialLoginState(),
-      step: LOGIN_STEPS.failed,
-      email: next.email,
-      state: LOGIN_STATES.transient,
-      error: (error?.offline || error?.code === 'network'
-        ? '当前网络不可用，请恢复网络后从第一步重新登录'
-        : error?.message || 'Apple 登录失败，请从第一步重新登录').replace(/[。.!！]+$/, ''),
-      retryable: true,
-      detail: null,
-    }
+    return failureStep(next, error, phase)
   }
 }
 

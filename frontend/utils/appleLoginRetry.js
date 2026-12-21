@@ -6,6 +6,7 @@ export const MAX_LOGIN_WAIT_MS = 10_000
 export function classifyAppleLoginFailure(result = {}) {
   const { status, network, proxy } = result
   const structured = classifyAppleLoginState(result)
+  if (structured === LOGIN_STATES.codeRejected) return 'code-rejected'
   if (structured === LOGIN_STATES.mfaRequired) return 'mfa'
   if (structured === LOGIN_STATES.locked) return 'locked'
   if (structured === LOGIN_STATES.credentialsError) return 'credentials'

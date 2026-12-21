@@ -9,7 +9,7 @@
           v-model="searchQuery"
           placeholder="搜索应用名称或输入 App ID..."
           :loading="searching"
-          :disabled="accountManager.accounts.value.length === 0"
+          :disabled="Boolean(accountUnavailable)"
           clearable
           size="large"
           class="search-input"
@@ -20,7 +20,8 @@
             <Search class="search-input__icon" />
           </template>
         </MobileInput>
-        <div v-if="selectedAccount" class="region-scope" role="status">
+        <p v-if="accountUnavailable" class="region-scope" role="status">搜索不可用 · {{ accountUnavailable }}</p>
+        <div v-if="selectedAccount && !accountUnavailable" class="region-scope" role="status">
           <span>{{ selectedAccount }} · {{ regionScopeText }}</span>
           <InfoHint label="区域范围说明">
             搜索与下载使用当前 Apple 账号的 App Store 地区，可在导航旁切换账号
@@ -183,7 +184,7 @@
                 v-if="!selectedAccount && accountManager.accounts.value.length === 0"
                 class="sheet-hint"
               >
-                请先在设置中添加 Apple 账号
+                {{ accountUnavailable }}
               </p>
 
               <PurchaseStatusCard
@@ -194,6 +195,10 @@
                 @check="checkPurchase"
                 @open-store="openAppStore"
               />
+
+              <p v-if="purchaseDiagnostic" class="sheet-hint" role="status">
+                {{ purchaseDiagnostic }}
+              </p>
 
               <!-- 进度面板 -->
               <div
@@ -207,7 +212,7 @@
                 <ProgressBar :value="progressPercent" />
                 <AppleLoginRetry
                   :retry="retry"
-                  @cancel="cancelLogin"
+                  @cancel="onCancelCode"
                 />
                 <!-- 下载中途需要验证码：在同一张下载面板里完成第二步，然后继续原下载 -->
                 <template v-if="authStep === 'credentials'">
@@ -329,7 +334,7 @@
                   type="primary"
                   size="large"
                   block
-                  :disabled="!canDownload || offline"
+                  :disabled="busy"
                   @click="startDownload"
                 >
                   {{ offline ? '当前离线，恢复后可下载' : '下载' }}
@@ -365,7 +370,7 @@ import { useConnectivity } from '../composables/useConnectivity.js'
 import { OFFLINE_ERROR } from '../utils/connectivity.js'
 import { hydrate, writeDraft } from '../utils/formDraft.js'
 import { appendLog, STAGE_LABELS } from '../utils/pipelineStages.js'
-import { describeLoginFailure, loginFailureText } from '../utils/loginFailureDetail.js'
+import { appleDiagnostic, describeLoginFailure, loginFailureText } from '../utils/loginFailureDetail.js'
 import { catalogRequests, formatRegionLabel } from '../utils/regionIdentity.js'
 import {
   classifyPurchaseStatus,
@@ -386,6 +391,9 @@ defineEmits(['navigate-settings'])
 
 const { retry, start: startLogin, cancel: cancelLogin } = useAppleLoginRetry()
 const accountManager = useAppleAccountManager()
+const accountUnavailable = computed(() => accountManager.readError.value
+  || (accountManager.loading.value ? '正在读取本地账号…' : '')
+  || (!accountManager.accounts.value.length ? '暂无本地账号，请在设置中添加或从备份恢复' : ''))
 const { selectedAccount, currentRegion, downloading, checkingPurchase, busy, setRegion } = props.accountSelection
 const selectedApp = ref(null)
 const selectedVersionId = ref('')
@@ -402,6 +410,7 @@ const downloadError = ref('')
 const downloadErrorStage = ref('')
 const purchaseRequired = ref(false)
 const purchaseView = ref(null)
+const purchaseDiagnostic = ref('')
 const purchasePhase = ref('idle')
 const purchaseRecords = ref([])
 const historyItems = ref([])
@@ -549,9 +558,6 @@ async function openFavorite(item) {
 const appInScope = computed(() => {
   return selectedApp.value?.storeRegion?.toUpperCase() === currentRegion.value
 })
-const canDownload = computed(() => {
-  return selectedAccount.value && appInScope.value && accountManager.unlocked.value && !busy.value
-})
 
 const regionScopeText = computed(() => {
   if (!selectedAccount.value) return '请选择账号后再查询'
@@ -573,6 +579,7 @@ function refreshHistory() {
 }
 
 function resetPurchaseView() {
+  purchaseDiagnostic.value = ''
   purchaseRequired.value = false
   purchaseView.value = null
   purchasePhase.value = 'idle'
@@ -632,6 +639,12 @@ async function doSearch(term) {
     return
   }
   searchError.value = ''
+  if (accountUnavailable.value) {
+    searchError.value = accountUnavailable.value
+    searchResults.value = []
+    searching.value = false
+    return
+  }
   const requests = catalogRequests(currentRegion.value)
   if (requests.length !== 1) {
     searchResults.value = []
@@ -763,6 +776,7 @@ function recordDownload(resultCode, version, failure) {
 async function checkPurchase() {
   if (purchaseAttemptPlan({ automatic: false, inFlight: purchasePhase.value === 'loading' }) !== 'once') return
   if (!appInScope.value || !selectedAccount.value || busy.value) return
+  purchaseDiagnostic.value = ''
   checkingPurchase.value = true
   purchasePhase.value = 'loading'
   purchaseRequired.value = false
@@ -771,6 +785,7 @@ async function checkPurchase() {
     if (!creds?.dsPersonId || !creds?.passwordToken) {
       purchaseView.value = classifyPurchaseStatus({ failureType: '2042', customerMessage: '登录已过期' })
       purchasePhase.value = 'error'
+      purchaseDiagnostic.value = 'Apple 会话探活：未找到本地保存的会话，请重新登录（HTTP —，Apple —，expired）'
       return
     }
     const store = new Store()
@@ -796,10 +811,14 @@ async function checkPurchase() {
     }
     const status = classifyPurchaseStatus(result)
     purchaseView.value = status
+    if (status.state === 'unknown' || status.state === 'session-expired') {
+      purchaseDiagnostic.value = `Apple 会话探活：无法确认保存的会话（${appleDiagnostic(result)}）`
+    }
     purchaseRequired.value = status.state === 'not-purchased'
     if (status.state === 'purchased' || status.state === 'not-purchased') rememberOutcome(status.state)
     purchasePhase.value = status.state === 'unknown' || status.state === 'session-expired' ? 'error' : 'success'
   } catch (error) {
+    purchaseDiagnostic.value = `Apple 会话探活：无法读取保存的会话（${appleDiagnostic(null, error)}）`
     purchaseView.value = classifyPurchaseStatus({
       customerMessage: error.message,
       code: error.code,
@@ -824,12 +843,7 @@ async function clearHistory() {
 }
 
 async function startDownload() {
-  if (!canDownload.value || downloading.value) return
-  if (offline.value) {
-    downloadError.value = OFFLINE_ERROR
-    downloadErrorStage.value = ''
-    return
-  }
+  if (busy.value || downloading.value) return
   downloadError.value = ''
   downloadErrorStage.value = ''
   credentialWarning.value = ''
@@ -846,9 +860,14 @@ async function startDownload() {
   let historyFailure
 
   try {
+    if (offline.value) throw new Error(OFFLINE_ERROR)
+    if (!selectedAccount.value || !accountManager.unlocked.value) {
+      throw new Error(accountUnavailable.value || '请选择浏览器中可用的 Apple 账号')
+    }
     const email = selectedAccount.value
     const creds = await accountManager.getAccountCredentials(email)
-    if (!creds) throw new Error('无法读取账号凭据，请刷新页面重试')
+    if (!creds) throw new Error('本地账号已不存在，请在设置中添加或从备份恢复')
+    if (!appInScope.value) throw new Error('请选择当前 Apple 账号地区中的应用')
     const appId = String(selectedApp.value.trackId)
     const appVerId = selectedVersionId.value || undefined
 
@@ -921,14 +940,14 @@ async function startDownload() {
       historyResult = view.state === 'not-purchased' || view.state === 'session-expired' || view.state === 'unknown'
         ? view.state
         : 'failed'
-      downloadError.value = e.message
+      downloadError.value = `${view.message}，${view.nextStep}`
       downloadErrorStage.value = ''
       progressStage.value = `${e.stageLabel || '下载'}失败`
     } else if (e.stage === 'authorize' || e.appleResult?.needsMfa || e.appleResult?.loginFailure === 'mfa') {
       downloadErrorStage.value = e.stageLabel || ''
       const source = e.appleResult || { customerMessage: e.message }
       const detail = describeLoginFailure(source)
-      downloadError.value = detail.kind === 'unknown'
+      downloadError.value = e.stage === 'authorize' || detail.kind === 'unknown'
         ? (e.message || '下载失败').replace(/[。.!！]+$/, '')
         : loginFailureText(source)
       progressStage.value = `${downloadErrorStage.value || '下载'}失败`
@@ -939,20 +958,18 @@ async function startDownload() {
       downloadErrorStage.value = e.stageLabel || ''
       downloadError.value = (e.offline || e.code === 'network'
         ? OFFLINE_ERROR
-        : e.message || '下载失败').replace(/[。.!！]+$/, '')
+        : e.appleResult && e.stage === 'purchase'
+          ? 'Apple 未确认获取结果，请在当前账号地区的 App Store 核对价格、条款和购买记录'
+          : e.message || '下载失败').replace(/[。.!！]+$/, '')
       // Leave the progress panel showing the stage that failed so the log and
       // the error panel agree on where it stopped.
       progressStage.value = `${downloadErrorStage.value || '下载'}失败`
     }
     const stage = e.stage || 'authorize'
     downloadErrorStage.value = STAGE_LABELS[stage]
-    const code = String(e.appleResult?.failureType ?? e.appleResult?.metrics?.messageCode ?? '')
-    const statusCode = e.appleResult?.httpStatus ?? e.status ?? e.cause?.status
-    const details = [
-      /^-?\d+$/.test(code) ? `Apple failureType ${code}` : '',
-      statusCode >= 400 && !downloadError.value.includes(`HTTP ${statusCode}`) ? `HTTP ${statusCode}` : '',
-    ].filter(Boolean).join('，')
-    if (details) downloadError.value += `（${details}）`
+    if ((!downloadError.value.includes('HTTP ') || e.appleResult) && !login.signal.aborted && !e.cancelled) {
+      downloadError.value += `（${appleDiagnostic(e.appleResult, e.cause || e)}）`
+    }
     historyFailure = { stage, reason: downloadError.value }
   } finally {
     resetAuthStep()

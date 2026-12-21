@@ -19,6 +19,7 @@ const accounts = ref([])
 const unlocked = ref(false)
 const hasPin = ref(false)
 const loading = ref(false)
+const readError = ref('')
 
 let _stateInitialized = false
 
@@ -37,6 +38,9 @@ export function useAppleAccountManager() {
       hasPin.value = await isMasterPinSet()
       unlocked.value = isUnlocked()
       if (unlocked.value) await refreshAccounts()
+    } catch (error) {
+      readError.value ||= '无法读取本地凭据密钥，原始记录已保留'
+      throw error
     } finally {
       loading.value = false
       _stateInitialized = true
@@ -45,10 +49,11 @@ export function useAppleAccountManager() {
 
   async function refreshAccounts() {
     try {
-      const emails = await listAppleAccounts()
-      accounts.value = emails || []
-    } catch {
-      accounts.value = []
+      accounts.value = await listAppleAccounts()
+      readError.value = ''
+    } catch (error) {
+      readError.value = '无法读取本地账号列表，原始记录已保留'
+      throw error
     }
   }
 
@@ -71,8 +76,8 @@ export function useAppleAccountManager() {
   async function getAccountCredentials(email) {
     try {
       return await loadAppleAccount(email)
-    } catch {
-      return null
+    } catch (cause) {
+      throw new Error('无法读取或解密此本地账号，原始记录已保留', { cause })
     }
   }
 
@@ -106,6 +111,7 @@ export function useAppleAccountManager() {
     unlocked,
     hasPin,
     loading,
+    readError,
     accountsCount,
     isReady,
     refreshState,
