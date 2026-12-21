@@ -20,23 +20,12 @@
             <Search class="search-input__icon" />
           </template>
         </MobileInput>
-        <AccountSelector
-          v-model="selectedAccount"
-          :accounts="accountManager.accounts.value"
-          :account-regions="accountRegionsMap"
-          :default-email="defaultEmail"
-          :default-feedback="defaultFeedback"
-          @add-account="$emit('navigate-settings')"
-          @select="onAccountSelect"
-          @set-default="onSetDefault"
-        />
-        <p
-          v-if="accountManager.accounts.value.length"
-          class="region-scope"
-          role="status"
-        >
-          {{ regionScopeText }}
-        </p>
+        <div v-if="selectedAccount" class="region-scope" role="status">
+          <span>{{ selectedAccount }} · {{ regionScopeText }}</span>
+          <InfoHint label="区域范围说明">
+            搜索与下载使用当前 Apple 账号的 App Store 地区，可在导航旁切换账号
+          </InfoHint>
+        </div>
       </div>
     </div>
 
@@ -201,7 +190,7 @@
                 :status="purchaseView"
                 :phase="purchasePhase"
                 :records="purchaseRecords"
-                :disabled="!selectedAccount || downloading"
+                :disabled="!selectedAccount || busy"
                 @check="checkPurchase"
                 @open-store="openAppStore"
               />
@@ -358,8 +347,8 @@
 import AppleLoginRetry from './AppleLoginRetry.vue'
 import AppleCodeStep from './AppleCodeStep.vue'
 import { useAppleLoginRetry } from '../composables/useAppleLoginRetry.js'
-import { ref, computed, reactive, onMounted, onScopeDispose, watch } from 'vue'
-import AccountSelector from './AccountSelector.vue'
+import { ref, computed, onMounted, onScopeDispose, watch } from 'vue'
+import InfoHint from './InfoHint.vue'
 import DownloadHistoryPanel from './DownloadHistoryPanel.vue'
 import PurchaseStatusCard from './PurchaseStatusCard.vue'
 import VersionSelectList from './VersionSelectList.vue'
@@ -376,12 +365,6 @@ import { useConnectivity } from '../composables/useConnectivity.js'
 import { OFFLINE_ERROR } from '../utils/connectivity.js'
 import { hydrate, writeDraft } from '../utils/formDraft.js'
 import { appendLog, STAGE_LABELS } from '../utils/pipelineStages.js'
-import {
-  bindAccountRegion,
-  readDefaultAccount,
-  resolveSelectedAccount,
-  writeDefaultAccount,
-} from '../utils/accountSelection.js'
 import { describeLoginFailure, loginFailureText } from '../utils/loginFailureDetail.js'
 import { catalogRequests, formatRegionLabel } from '../utils/regionIdentity.js'
 import {
@@ -398,17 +381,14 @@ import {
 import { readFavorites, sameFavorite, toggleFavorite } from '../utils/ipaFavorites.js'
 import { appleAvailability, availabilityHint, catalogAvailability } from '../utils/appAvailability.js'
 
+const props = defineProps({ accountSelection: { type: Object, required: true } })
 defineEmits(['navigate-settings'])
 
 const { retry, start: startLogin, cancel: cancelLogin } = useAppleLoginRetry()
 const accountManager = useAppleAccountManager()
-const selectedAccount = ref('')
-const defaultEmail = ref(readDefaultAccount(localStorage))
-const defaultFeedback = ref({ email: '', phase: 'idle', text: '' })
-const currentRegion = ref('')
+const { selectedAccount, currentRegion, downloading, checkingPurchase, busy, setRegion } = props.accountSelection
 const selectedApp = ref(null)
 const selectedVersionId = ref('')
-const downloading = ref(false)
 const showProgress = ref(false)
 const progressPercent = ref(0)
 const progressStage = ref('')
@@ -558,7 +538,7 @@ async function openFavorite(item) {
       favoriteFeedback.value = availabilityHint(region)
       return
     }
-    selectApp(match[0], item.versionId)
+    selectApp({ ...match[0], storeRegion: region }, item.versionId)
   } catch {
     favoriteFeedback.value = 'Apple 查询失败，请稍后重试'
   } finally {
@@ -566,28 +546,17 @@ async function openFavorite(item) {
   }
 }
 
-// 构建 accountRegions 供 AccountSelector 显示
-const accountRegionsMap = reactive({})
-async function loadAllAccountRegions() {
-  for (const email of accountManager.accounts.value) {
-    try {
-      const creds = await accountManager.getAccountCredentials(email)
-      accountRegionsMap[email] = creds?.region || ''
-    } catch {
-      accountRegionsMap[email] = ''
-    }
-  }
-  if (selectedAccount.value) applyRegion(selectedAccount.value, { research: false })
-}
-
+const appInScope = computed(() => {
+  return selectedApp.value?.storeRegion?.toUpperCase() === currentRegion.value
+})
 const canDownload = computed(() => {
-  return selectedAccount.value && selectedApp.value && accountManager.unlocked.value && !downloading.value
+  return selectedAccount.value && appInScope.value && accountManager.unlocked.value && !busy.value
 })
 
 const regionScopeText = computed(() => {
   if (!selectedAccount.value) return '请选择账号后再查询'
   if (!currentRegion.value) return '区域范围未识别，已停止查询'
-  return `区域范围 ${formatRegionLabel(currentRegion.value)}，只查询该区`
+  return formatRegionLabel(currentRegion.value)
 })
 
 function regionLabel(region) {
@@ -609,50 +578,23 @@ function resetPurchaseView() {
   purchasePhase.value = 'idle'
 }
 
-function applyRegion(email, { research }) {
-  currentRegion.value = bindAccountRegion(email, accountRegionsMap).region
-  if (research && searchQuery.value.trim()) handleSearch()
-}
-
-function onSetDefault(email) {
-  defaultFeedback.value = { email, phase: 'saving', text: '处理中' }
-  try {
-    defaultEmail.value = writeDefaultAccount(email, accountManager.accounts.value, localStorage)
-    defaultFeedback.value = { email, phase: 'success', text: '已设为默认' }
-  } catch {
-    defaultFeedback.value = { email, phase: 'error', text: '设置失败' }
-  }
-}
-
-onMounted(async () => {
-  await accountManager.refreshState()
-  await loadAllAccountRegions()
+onMounted(() => {
   refreshHistory()
   refreshPurchaseRecords()
 })
 
-async function onAccountSelect(email) {
-  selectedAccount.value = email
-  resetPurchaseView()
-  applyRegion(email, { research: true })
-}
-
-watch(() => accountManager.accounts.value, (accounts) => {
-  if (!accounts.length) {
-    selectedAccount.value = ''
-    applyRegion('', { research: false })
-    return
+watch([selectedAccount, currentRegion], () => {
+  searchToken++
+  searching.value = false
+  searchResults.value = []
+  searchError.value = ''
+  lastTerm.value = ''
+  if (!downloading.value && !checkingPurchase.value) {
+    clearSelectedApp()
+    resetPurchaseView()
   }
-  const next = resolveSelectedAccount({
-    accounts,
-    defaultEmail: defaultEmail.value || readDefaultAccount(localStorage),
-    current: selectedAccount.value,
-  })
-  if (next !== selectedAccount.value) {
-    selectedAccount.value = next
-    applyRegion(next, { research: false })
-  }
-}, { immediate: true })
+  handleSearch()
+})
 
 // ===== 搜索逻辑 — 内联，与自托管版一致 =====
 let searchDebounce = null
@@ -820,7 +762,8 @@ function recordDownload(resultCode, version, failure) {
 
 async function checkPurchase() {
   if (purchaseAttemptPlan({ automatic: false, inFlight: purchasePhase.value === 'loading' }) !== 'once') return
-  if (!selectedApp.value || !selectedAccount.value) return
+  if (!appInScope.value || !selectedAccount.value || busy.value) return
+  checkingPurchase.value = true
   purchasePhase.value = 'loading'
   purchaseRequired.value = false
   try {
@@ -863,6 +806,8 @@ async function checkPurchase() {
       network: error.network,
     })
     purchasePhase.value = 'error'
+  } finally {
+    checkingPurchase.value = false
   }
 }
 
@@ -929,10 +874,7 @@ async function startDownload() {
             passwordToken: newAuth.passwordToken,
             region: newAuth.region || creds.region,
           })
-          if (newAuth.region) {
-            accountRegionsMap[email] = newAuth.region
-            if (selectedAccount.value === email) currentRegion.value = bindAccountRegion(email, accountRegionsMap).region
-          }
+          if (newAuth.region) setRegion(email, newAuth.region)
         } catch {
           // The download can still finish, but the refreshed token was not
           // saved: say so instead of letting the next run silently re-login.
@@ -1084,6 +1026,10 @@ async function startDownload() {
 }
 
 .region-scope {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-wrap: anywhere;
   margin: var(--space-2) 0 0;
   color: var(--color-text);
   font-size: var(--font-size-caption);
