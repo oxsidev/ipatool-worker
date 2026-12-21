@@ -209,6 +209,29 @@ test('a redirect to an approved Apple host is followed once with the new URL', a
   assert.equal(calls[3].headers['X-Apple-Store-Front'], '143444-2,29')
 })
 
+test('code submission stays on the endpoint that issued the challenge', async (t) => {
+  noDocument(t)
+  const target = 'https://p71-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/'
+  const calls = stubFetch(t, (payload) => {
+    if (payload.method === 'GET') return proxyReply(BAG)
+    if (!payload.url.startsWith(target)) return proxyReply('', {
+      status: 302,
+      headers: { location: target, 'X-Apple-Store-Front': '143444-2,29' },
+    })
+    const body = parsePlist(Buffer.from(payload.body, 'base64').toString())
+    if (body.attempt === '4') return proxyReply(plistFailure('-1006', 'Enter the verification code'))
+    return proxyReply(buildPlist({ dsPersonId: '123', passwordToken: 'mock-token' }))
+  })
+  const store = new Store()
+  await store.authenticate('mock@example.com', 'synthetic')
+  const result = await store.authenticate('mock@example.com', 'synthetic', '123456')
+  assert.equal(result._state, 'success')
+  assert.equal(result.region, 'GB')
+  assert.deepEqual(calls.map(call => call.method), ['GET', 'POST', 'POST', 'POST'])
+  assert.equal(calls[3].url, calls[2].url)
+  assert.equal(calls[3].sapSignature, true)
+})
+
 test('a redirect away from Apple is refused instead of being followed', async (t) => {
   noDocument(t)
   const calls = stubFetch(t, (payload) => {
@@ -429,13 +452,13 @@ test('redirect loops are stopped before submitting to the same URL again', async
   assert.match(result.customerMessage, /重定向出现循环.*HTTP 302/)
 })
 
-test('failed native fallback reports missing bag and auth fields', async (t) => {
+test('failed native fallback reports missing bag and empty response', async (t) => {
   noDocument(t)
   stubFetch(t, (payload) => payload.method === 'GET'
     ? proxyReply(buildPlist({}))
     : proxyReply('', { status: 204 }))
   const result = await new Store().authenticate('user@example.com', 'mock-password', '')
-  assert.match(result.customerMessage, /缺少 authenticateAccount.*缺少 dsPersonId、passwordToken（HTTP 204）/)
+  assert.match(result.customerMessage, /缺少 authenticateAccount.*响应为空（HTTP 204）/)
 })
 
 test('Configurator challenge is only inferred before a code was submitted', async (t) => {
@@ -445,7 +468,7 @@ test('Configurator challenge is only inferred before a code was submitted', asyn
     : proxyReply(buildPlist({ customerMessage: 'MZFinance.BadLogin.Configurator.message' })))
   const store = new Store()
   assert.equal((await store.authenticate('user@example.com', 'secret')).needsMfa, true)
-  assert.equal((await store.authenticate('user@example.com', 'secret', '123456')).loginState, 'credentials_error')
+  assert.equal((await store.authenticate('user@example.com', 'secret', '123456')).loginState, 'code_rejected')
 })
 
 for (const [label, challenge] of [
@@ -473,9 +496,13 @@ for (const [label, challenge] of [
 
     const second = await submitLogin(first, { ...options, code: '123456' })
     assert.equal(second.step, 'done')
-    assert.equal(calls.length, 4)
-    assert.equal(calls[3].sapSignature, true)
-    assert.equal(parsePlist(Buffer.from(calls[3].body, 'base64').toString()).password, 'mock-password123456')
+    assert.equal(calls.length, 3)
+    assert.equal(calls[2].sapSignature, true)
+    assert.equal(calls[2].url, calls[1].url)
+    const passwordRequest = parsePlist(Buffer.from(calls[1].body, 'base64').toString())
+    const codeRequest = parsePlist(Buffer.from(calls[2].body, 'base64').toString())
+    assert.equal(codeRequest.guid, passwordRequest.guid)
+    assert.equal(codeRequest.password, 'mock-password123456')
   })
 }
 
@@ -502,3 +529,66 @@ test('5002 only becomes a missing license when Apple gives an ownership reason',
     assert.equal(result.failureType, expected)
   }
 })
+
+for (const [candidate, expected] of [
+  ['https://auth.itunes.apple.com/auth/v1/native', 'https://auth.itunes.apple.com/auth/v1/native/fast/'],
+  ['/auth/v1/native', 'https://auth.itunes.apple.com/auth/v1/native/fast/'],
+  ['auth/v1/native?channel=a%26b', 'https://auth.itunes.apple.com/auth/v1/native/fast/?channel=a%26b'],
+  ['https://auth.itunes.apple.com/custom?guid=bag-guid', 'https://auth.itunes.apple.com/custom?guid=bag-guid'],
+  ['/WebObjects/MZFinance.woa/wa/authenticate', 'https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/'],
+  ['https://p71-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate?channel=store',
+    'https://p71-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/?channel=store'],
+]) {
+  test(`bag authentication URL: ${candidate}`, async (t) => {
+    noDocument(t)
+    const calls = stubFetch(t, (payload) => payload.method === 'GET'
+      ? proxyReply(buildPlist({ authenticateAccount: candidate }))
+      : proxyReply(AUTH_OK))
+    const store = new Store()
+    assert.equal((await store.authenticate('user@example.com', 'mock-password', ''))._state, 'success')
+    const url = new URL(expected)
+    if (!url.searchParams.has('guid')) url.searchParams.set('guid', store.guid)
+    assert.equal(calls[1].url, url.href)
+  })
+}
+
+for (const outcome of ['success', 'challenge', 'code 404', '404']) {
+  test(`bag authentication HTTP 404 falls back once: ${outcome}`, async (t) => {
+    noDocument(t)
+    const calls = stubFetch(t, (payload) => {
+      if (payload.method === 'GET') return proxyReply(BAG)
+      if (calls.length === 2 || outcome === '404') return proxyReply('mock-password', { status: 404 })
+      if (calls.length === 4 && outcome === 'code 404') return proxyReply('', { status: 404 })
+      if (calls.length === 3 && ['challenge', 'code 404'].includes(outcome)) {
+        return proxyReply(buildPlist({ customerMessage: 'MZFinance.BadLogin.Configurator_message' }))
+      }
+      return proxyReply(AUTH_OK)
+    })
+    const store = new Store()
+    const passwordStep = store.authenticate('user@example.com', 'mock-password', '')
+    if (outcome === '404') {
+      await assert.rejects(passwordStep, (error) => {
+        assert.match(error.message, /bag.*HTTP 404.*商店登录主机.*密码验证.*HTTP 404.*原生登录主机/)
+        assert.doesNotMatch(error.message, /mock-password/)
+        return true
+      })
+    } else {
+      const result = await passwordStep
+      if (['challenge', 'code 404'].includes(outcome)) assert.equal(store.authChallenge.endpoint, calls[2].url)
+      else assert.equal(result._state, 'success')
+    }
+    assert.equal(calls.length, 3)
+    assert.equal(calls[1].body, calls[2].body)
+    assert.equal(calls[2].url, `https://auth.itunes.apple.com/auth/v1/native/fast/?guid=${store.guid}`)
+    if (['challenge', 'code 404'].includes(outcome)) {
+      const codeStep = store.authenticate('user@example.com', 'mock-password', '123456')
+      if (outcome === 'code 404') {
+        await assert.rejects(codeStep, /验证码验证请求失败（HTTP 404），目标：原生登录主机/)
+      } else {
+        assert.equal((await codeStep)._state, 'success')
+      }
+      assert.equal(calls.length, 4)
+      assert.equal(calls[3].url, calls[2].url)
+    }
+  })
+}

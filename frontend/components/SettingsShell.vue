@@ -74,6 +74,8 @@
           v-if="encryptionReady"
           class="settings-card"
         >
+          <p v-if="accountManager.readError.value || accountReadError" role="alert">{{ accountManager.readError.value || accountReadError }}</p>
+          <p v-else-if="!appleEmails.length" role="status">暂无本地账号，请添加或从备份恢复</p>
           <div
             v-for="email in appleEmails"
             :key="email"
@@ -145,17 +147,17 @@
             <MobileInput
               v-model="addForm.password"
               type="password"
-              label="密码（App 专用密码）"
-              placeholder="xxxx-xxxx-xxxx-xxxx"
+              label="Apple ID 密码"
+              placeholder="请输入 Apple ID 密码"
               :disabled="addForm.verifying || codeStep"
             >
               <template #label-info>
                 <InfoHint
                   label="两步登录说明"
                   :lines="[
-                    '第 1 步只提交 Apple ID 和密码',
+                    '请使用 Apple ID 账号密码，App 专用密码无法登录 App Store',
                     '需要二次验证时，Apple 会把验证码推送到该账号的受信任设备，界面会切到第 2 步',
-                    '密码和验证码只留在内存里，不写入草稿或本地存储',
+                    '密码只保存在当前浏览器本地，验证码不会保存',
                   ]"
                 />
               </template>
@@ -224,7 +226,7 @@
         <div class="settings-card">
           <AccountBackup
             :ready="encryptionReady"
-            @restored="refreshRestoredAccounts"
+            @restored="refreshState"
           />
         </div>
 
@@ -235,7 +237,7 @@
           <AccountBackup
             kv
             :ready="encryptionReady"
-            @restored="refreshRestoredAccounts"
+            @restored="refreshState"
           />
         </div>
 
@@ -339,7 +341,6 @@ import { useConnectivity } from '../composables/useConnectivity.js'
 import { OFFLINE_ERROR } from '../utils/connectivity.js'
 import { clearDraft, hydrate, pick, writeDraft } from '../utils/formDraft.js'
 import {
-  listAppleAccounts,
   deleteAppleAccount,
   saveAppleAccount,
   loadAppleAccount,
@@ -366,6 +367,7 @@ const appStore = useAppStore()
 const { darkModeLabel } = useDark()
 const { retry, start: startLogin, cancel: abortLogin } = useAppleLoginRetry()
 const accountManager = useAppleAccountManager()
+const accountReadError = ref('')
 const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'dev'
 
 const encryptionReady = ref(false)
@@ -413,18 +415,16 @@ function defaultButtonText(email) {
 }
 
 async function refreshAccounts() {
-  try {
-    appleEmails.value = await listAppleAccounts()
-  } catch {
-    appleEmails.value = []
-  }
+  accountReadError.value = ''
+  appleEmails.value = accountManager.accounts.value
   const regions = {}
   for (const email of appleEmails.value) {
     try {
       const creds = await loadAppleAccount(email)
       regions[email] = creds?.region || ''
     } catch {
-      regions[email] = ''
+      regions[email] = '无法解密'
+      accountReadError.value = '部分本地账号无法读取或解密，原始记录已保留'
     }
   }
   accountRegions.value = regions
@@ -442,7 +442,7 @@ async function refreshState() {
     encryptionReady.value = isUnlocked()
     if (encryptionReady.value) await refreshAccounts()
   } catch {
-    encryptionError.value = '无法初始化本地凭据加密'
+    encryptionError.value = accountManager.readError.value || '无法初始化本地凭据加密'
   }
 }
 
@@ -501,8 +501,13 @@ function onCodeSubmit(code) {
 
 async function onAddAccount(code = '') {
   if (addForm.verifying) return
+  if (!codeStep.value && (!addForm.email.trim() || !addForm.password)) {
+    addForm.error = 'Apple 密码步骤：请输入 Apple ID 和密码'
+    addForm.retryable = false
+    return
+  }
   if (offline.value) {
-    addForm.error = OFFLINE_ERROR
+    addForm.error = `Apple 登录：${OFFLINE_ERROR}`
     addForm.offline = true
     addForm.retryable = true
     return
@@ -531,7 +536,7 @@ async function onAddAccount(code = '') {
       // 需要验证码是正常的一步，不是登录失败：界面切到第 2 步。
       addForm.error = next.error
       addForm.retryable = Boolean(next.retryable)
-      if (next.step === LOGIN_STEPS.failed) addForm.password = ''
+      if (next.step === LOGIN_STEPS.failed && !next.retryable) addForm.password = ''
       return
     }
 
@@ -566,7 +571,7 @@ async function onAddAccount(code = '') {
     if (login.signal.aborted) {
       return
     } else if (e.offline || e.code === 'network') {
-      addForm.error = OFFLINE_ERROR
+      addForm.error = `Apple 登录：${OFFLINE_ERROR}`
       addForm.offline = true
       addForm.retryable = true
       loginState.value = restartLogin(loginState.value)

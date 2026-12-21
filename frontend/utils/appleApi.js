@@ -54,9 +54,10 @@ export function normalizeAuthUrl(raw) {
     return url.toString()
   }
   if (url.hostname !== NATIVE_AUTH_HOST) return raw
-  let path = url.pathname.replace(/\/+$/, '')
-  if (!path.endsWith('/fast')) path += '/fast'
-  url.pathname = `${path}/`
+  const path = url.pathname.replace(/\/+$/, '')
+  if (path === '/auth/v1/native' || path === '/auth/v1/native/fast') {
+    url.pathname = '/auth/v1/native/fast/'
+  }
   return url.toString()
 }
 
@@ -388,7 +389,19 @@ export class Store {
     const candidates = [parsed?.authenticateAccount, parsed?.urlBag?.authenticateAccount]
     for (const candidate of candidates) {
       if (typeof candidate !== 'string' || !candidate.trim()) continue
-      const endpoint = approvedAuthEndpoint(normalizeAuthUrl(candidate))
+      // Resolve path-only bag values on the Apple service that owns the path.
+      let resolved
+      try {
+        resolved = new URL(candidate.trim(), `https://${NATIVE_AUTH_HOST}/`)
+        if (resolved.host === NATIVE_AUTH_HOST
+          && !/^(?:[a-z][a-z0-9+.-]*:|[\\/]{2})/i.test(candidate.trim())
+          && resolved.pathname.startsWith('/WebObjects/MZFinance.woa/')) {
+          resolved.hostname = 'buy.itunes.apple.com'
+        }
+      } catch {
+        continue
+      }
+      const endpoint = approvedAuthEndpoint(normalizeAuthUrl(resolved.href))
       if (endpoint) return { endpoint }
     }
     const reason = candidates.some((value) => value != null && value !== '')
@@ -399,9 +412,12 @@ export class Store {
 
   async authenticate(email, password, mfa, { signal } = {}) {
     signal?.throwIfAborted()
+    const cleanMfa = String(mfa || '').replace(/\s+/g, '')
+    const challenge = cleanMfa && this.authChallenge?.email === email ? this.authChallenge : null
+    this.authChallenge = null
     let discovery
     try {
-      discovery = await this._resolveAuthEndpoint(signal)
+      discovery = challenge || await this._resolveAuthEndpoint(signal)
     } catch (e) {
       signal?.throwIfAborted()
       if (e instanceof RequestError && ['rate_limit', 'timeout', 'auth'].includes(e.code)) throw e
@@ -413,22 +429,24 @@ export class Store {
     let fallbackReason = discovery.reason
     const visited = new Set([url])
     let redirects = 0
+    const phase = cleanMfa ? '验证码验证' : '密码验证'
+    const hostCategory = () => isBuyHost(new URL(url).hostname) ? '商店登录主机' : '原生登录主机'
     const loginFailure = (failureType, status, reason) => ({
       _state: 'failure',
       failureType,
       httpStatus: status,
-      customerMessage: `${fallbackReason ? fallbackReason + '，已尝试原生登录。' : ''}Apple 登录${reason}（HTTP ${status}）`,
+      targetHost: hostCategory(),
+      customerMessage: `${fallbackReason ? fallbackReason + '，已尝试原生登录。' : ''}Apple ${phase}${reason}（HTTP ${status}），目标：${hostCategory()}`,
     })
     const loginHttpError = (response) => {
       const error = upstreamError(response)
-      error.message = loginFailure('RequestError', response.status, '请求失败').customerMessage
+      error.loginDiagnostic = loginFailure('RequestError', response.status, '请求失败').customerMessage
+      error.message = error.loginDiagnostic
       return error
     }
-    let inferredRegion = null
+    let inferredRegion = challenge?.region || null
     let lastResult = null
     let lastStatus
-    const cleanMfa = String(mfa || '').replace(/\s+/g, '')
-
     // `attempt` tells Apple which sign-in step this is: 4 = Apple ID +
     // password, 2 = the verification code for the session the password step
     // opened. Sending anything else makes Apple answer with a challenge we
@@ -465,13 +483,29 @@ export class Store {
         })
       } catch (e) {
         if (signal?.aborted) throw e
-        if (!e.sap) throw e
-        return { _state: 'failure', failureType: 'SapSigningError', customerMessage: e.message }
+        if (!e.sap) {
+          if (e instanceof RequestError && e.status) {
+            e.loginDiagnostic = loginFailure('RequestError', e.status, '请求失败').customerMessage
+              + (e.proxy ? '（站点代理）' : '')
+            e.message = e.loginDiagnostic
+          }
+          throw e
+        }
+        return { _state: 'failure', failureType: 'SapSigningError', httpStatus: e.status, sap: true }
       }
 
       this._observePod(r.headers, r.finalUrl || url)
       const region = regionFromHeaders(r.headers)
       if (region) inferredRegion = region
+
+      if (r.status === 404 && discovery.endpoint && !cleanMfa && !visited.has(nativeFallback)) {
+        fallbackReason = `bag 登录端点返回 HTTP 404（${hostCategory()}）`
+        url = nativeFallback
+        visited.add(url)
+        round -= 1
+        continue
+      }
+      if (r.status === 404) throw loginHttpError(r)
 
       if (r.status >= 300 && r.status < 400) {
         const location = headerValue(r.headers, 'location')?.trim()
@@ -479,7 +513,7 @@ export class Store {
           return loginFailure('RedirectError', r.status, '收到不支持的重定向状态')
         }
         if (!location) {
-          if (r.status === 301 && isBuyHost(new URL(url).hostname) && !visited.has(nativeFallback)) {
+          if (r.status === 301 && !challenge && isBuyHost(new URL(url).hostname) && !visited.has(nativeFallback)) {
             fallbackReason = '旧版登录端点返回 HTTP 301，缺少 Location'
             url = nativeFallback
             visited.add(url)
@@ -507,14 +541,18 @@ export class Store {
         continue
       }
 
+      if (!r.body.length && r.status < 400) return loginFailure('EmptyResponse', r.status, '响应为空')
       let result
       try {
-        result = parsePlist(utf8(r.body))
+        result = parsePlist(utf8(r.body), { missing: null })
       } catch {
         if (r.status >= 400) throw loginHttpError(r)
         return loginFailure('ParseError', r.status, '响应无法解析 plist')
       }
       if (r.status >= 400 && !failureText(result) && classifyAppleLoginState(result) === LOGIN_STATES.unknown) throw loginHttpError(r)
+      if (!result || typeof result !== 'object' || Array.isArray(result)) {
+        return loginFailure('ParseError', r.status, '响应无法解析 plist')
+      }
       lastResult = result
       lastStatus = r.status
 
@@ -548,6 +586,9 @@ export class Store {
 
     const missing = ['dsPersonId', 'passwordToken'].filter((field) => !out[field])
     const failure = withLoginState(out, Boolean(cleanMfa))
+    if ([LOGIN_STATES.mfaRequired, LOGIN_STATES.codeRejected].includes(failure.loginState)) {
+      this.authChallenge = { email, endpoint: url, region: inferredRegion }
+    }
     const messages = {
       [LOGIN_STATES.mfaRequired]: 'Apple 账号需要二次验证码',
       [LOGIN_STATES.credentialsError]: 'Apple ID 或密码不正确，请重新输入',
@@ -556,6 +597,7 @@ export class Store {
     return {
       ...failure,
       httpStatus: lastStatus,
+      targetHost: hostCategory(),
       _state: 'failure',
       customerMessage: messages[failure.loginState] || failure.appleCustomerMessage
         || loginFailure('MissingCredentials', lastStatus, `响应缺少 ${missing.join('、')}`).customerMessage,
@@ -593,7 +635,7 @@ export class Store {
       && Object.keys(result.dialog).length > 0
     const nonzeroStatus = result.status != null && String(result.status) !== '0'
     const blocked = failureCode(result) || result.needsMfa || hasDialog || failureText(result) || nonzeroStatus || r.status >= 400
-    if (r.status >= 400) result.httpStatus = r.status
+    result.httpStatus = r.status
     if (nonzeroStatus && !result.customerMessage) result.customerMessage = `Apple 未确认获取许可（业务状态 ${result.status}）`
     result._state = blocked ? 'failure' : 'success'
     return result
@@ -627,8 +669,8 @@ export class Store {
     this._observePod(r.headers, r.finalUrl || url)
     const result = withLoginState(parseAppleResult(r))
     if (!result.needsMfa && result.loginState === LOGIN_STATES.unknown) normalizeDownloadFailure(result)
-    if (r.status >= 400) result.httpStatus = r.status
-    const failureType = failureCode(result) || result.httpStatus
+    result.httpStatus = r.status
+    const failureType = failureCode(result) || r.status >= 400
     const songList = Array.isArray(result?.songList) ? result.songList : []
     result._state = failureType || result.needsMfa || songList.length === 0 ? 'failure' : 'success'
     if (result._state === 'failure' && !result.needsMfa) result.customerMessage = downloadFailureMessage(result)
@@ -645,7 +687,7 @@ function parseAppleResult(response) {
   }
   if (response.status >= 400 && !failureText(result) && classifyAppleLoginState(result) === LOGIN_STATES.unknown) throw upstreamError(response)
   if (result && typeof result === 'object' && !Array.isArray(result)) return result
-  throw new RequestError('unknown')
+  throw new RequestError('unknown', response.status)
 }
 
 // iTunes Search API - public, doesn't need auth, returns JSON. CORS-friendly.

@@ -8,7 +8,8 @@
 import { Store } from './appleApi.js'
 import { isAuthorizationFailure } from './appleSessionRecovery.js'
 import { classifyAppleLoginState, failureCode, failureText, LOGIN_STATES } from './appleLoginState.js'
-import { codeStep, initialLoginState, isCompleteCode, LOGIN_STEPS, submitLogin } from './appleLoginFlow.js'
+import { initialLoginState, isCompleteCode, LOGIN_STEPS, submitLogin } from './appleLoginFlow.js'
+import { appleDiagnostic } from './loginFailureDetail.js'
 import { classifyPurchaseStatus } from './purchaseStatus.js'
 import { uploadMultipart } from './r2Upload.js'
 import * as wakeLock from './wakeLock.js'
@@ -245,10 +246,7 @@ export async function runPipeline({
   let recovered = false
   const signal = login?.signal
 
-  async function authenticate(reason, challenge = false) {
-    if (challenge && challengeUsed) {
-      throw new PipelineError('authorize', 'Apple 再次要求验证码，本次下载已停止，请重新发起下载')
-    }
+  async function authenticate(reason) {
     let state = { ...initialLoginState(), email }
     if (!password) {
       stage('apple-auth', 0, '请输入 Apple ID 密码以继续…')
@@ -257,12 +255,8 @@ export async function runPipeline({
       if (!password) throw cancelledAuth()
     }
     const options = { store, password, signal, onRetry: login?.onRetry }
-    if (challenge) {
-      state = codeStep(state)
-    } else {
-      stage('apple-auth', 0, 'Apple ID 登录中…')
-      state = await submitLogin(state, options)
-    }
+    stage('apple-auth', 0, 'Apple ID 登录中…')
+    state = await submitLogin(state, options)
     const needsCode = state.step === LOGIN_STEPS.code
     if (needsCode) {
       if (challengeUsed || !onAuthRequired) {
@@ -281,8 +275,7 @@ export async function runPipeline({
     }
     signal?.throwIfAborted()
     if (state.step !== LOGIN_STEPS.done) {
-      const stepLabel = needsCode ? 'Apple 验证码步骤' : 'Apple 密码步骤'
-      throw new PipelineError('authorize', `${stepLabel}：${state.error}`)
+      throw new PipelineError('authorize', state.error)
     }
     const { dsPersonId, passwordToken, region } = state.auth
     if (accountRegion && region && accountRegion !== region) {
@@ -321,12 +314,15 @@ export async function runPipeline({
       result = await runStage(stageName, send)
     }
     if (classifyAppleLoginState(result) === LOGIN_STATES.mfaRequired) {
-      await runStage('authorize', () => authenticate(purchase ? 'purchase' : 'download', true))
+      if (challengeUsed) {
+        throw new PipelineError('authorize', `验证码验证结束后 Apple 在${purchase ? '获取许可' : '获取下载信息'}时再次要求验证（${appleDiagnostic(result)}）`)
+      }
+      await runStage('authorize', () => authenticate(purchase ? 'purchase' : 'download'))
       result = await runStage(stageName, send)
     }
     if (isAuthorizationFailure(result)) throw sessionExpired(stageName, result, 'Apple 登录状态已失效，请重新登录')
     if (classifyAppleLoginState(result) === LOGIN_STATES.mfaRequired) {
-      throw new PipelineError(stageName, 'Apple 再次要求验证码，本次下载已停止，请重新发起下载')
+      throw new PipelineError(stageName, `Apple 再次要求验证码，本次下载已停止（${appleDiagnostic(result)}）`)
     }
     return result
   }

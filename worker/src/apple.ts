@@ -145,6 +145,16 @@ export async function handleAppleProxy(req: Request, env: Env, sessionId?: strin
   // the body after any edit, so an inbound value is always overwritten.
   let signature: string | undefined
   let signedBody: ArrayBuffer | undefined
+  const started = Date.now()
+  const phase = body.sapSignature ? 'authenticate'
+    : /\/bag\.xml$/.test(target.pathname) ? 'bag'
+    : /\/buyProduct\/?$/.test(target.pathname) ? 'purchase'
+    : /\/volumeStoreDownloadProduct\/?$/.test(target.pathname) ? 'download'
+    : 'other'
+  const logProxy = (marker: string, upstreamStatus: number | null = null) => {
+    console.info('apple_proxy', { phase, upstreamStatus, marker, elapsedMs: Date.now() - started })
+  }
+
   if (body.sapSignature) {
     if (!sessionId) {
       return jsonResponse({ error: 'sap signing requires a session' }, { status: 401 })
@@ -157,6 +167,7 @@ export async function handleAppleProxy(req: Request, env: Env, sessionId?: strin
       signature = toBase64(signed)
       signedBody = toArrayBuffer(bodyBytes)
     } catch (err) {
+      logProxy('sap-signing')
       const failure = err as Error & { step?: string; causeCode?: string; causeDetail?: string }
       return jsonResponse(
         {
@@ -242,15 +253,20 @@ export async function handleAppleProxy(req: Request, env: Env, sessionId?: strin
     buf = await readCapped(upstream, MAX_PROXY_BYTES)
   } catch (err) {
     if (err instanceof ProxyTooLarge) {
-      console.warn('Apple API response too large')
+      logProxy('response-too-large')
       return jsonResponse({ error: 'response too large' }, { status: 413 })
     }
     const code = controller.signal.aborted ? 'timeout' : 'network'
-    console.warn('Apple API transport failure', code)
+    logProxy(code)
     return errorResponse(code)
   } finally {
     clearTimeout(timer)
   }
+
+  const marker = upstream.status >= 300 && upstream.status < 400
+    ? upstream.headers.has('location') ? 'redirect' : 'redirect-without-location'
+    : !buf.byteLength ? 'empty' : 'response'
+  logProxy(marker, upstream.status)
 
   const upstreamHeaders: Record<string, string> = {}
   upstream.headers.forEach((value, name) => {

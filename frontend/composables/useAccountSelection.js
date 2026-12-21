@@ -32,8 +32,13 @@ export function useAccountSelection(manager, storage = localStorage) {
     onCleanup(() => { stale = true })
     const revision = regionRevision
     const entries = await Promise.all(accounts.map(async email => {
-      const credentials = await manager.getAccountCredentials(email)
-      return [email, credentials?.region || '']
+      try {
+        const credentials = await manager.getAccountCredentials(email)
+        return [email, credentials?.region || '']
+      } catch (error) {
+        if (!stale) selectionFeedback.value = error.message
+        return [email, '']
+      }
     }))
     if (stale) return
     const regions = Object.fromEntries(entries)
@@ -59,8 +64,8 @@ export function useAccountSelection(manager, storage = localStorage) {
       setRegion(email, region)
       choice.value = email
       selectionFeedback.value = '已切换账号'
-    } catch {
-      selectionFeedback.value = '切换失败，无法确认账号地区'
+    } catch (error) {
+      selectionFeedback.value = error.message || '切换失败，无法确认账号地区'
     } finally {
       switching.value = false
     }

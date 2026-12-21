@@ -24,6 +24,7 @@
 export const LOGIN_STATES = {
   authenticated: 'authenticated',
   mfaRequired: 'mfa_required',
+  codeRejected: 'code_rejected',
   credentialsError: 'credentials_error',
   locked: 'locked',
   regionMismatch: 'region_mismatch',
@@ -91,6 +92,10 @@ export function classifyAppleLoginState(result, { hasMfa = false } = {}) {
 
   const text = failureText(result)
   const code = failureCode(result)
+  if (hasMfa && (/\b(?:incorrect|invalid|wrong|expired) (?:verification |security |authentication )?code\b|\b(?:verification |security |authentication )?code (?:is |was |has )?(?:incorrect|invalid|wrong|expired)\b|验证码.{0,6}(?:错误|不正确|无效|过期)/i.test(text)
+    || (!code || CONFIGURATOR_MESSAGE.test(code)) && CONFIGURATOR_MESSAGE.test(text))) {
+    return LOGIN_STATES.codeRejected
+  }
   if (MFA_FAILURE_TYPES.has(code) || /verificationCode|authCode/.test(code) || result.verificationRequired === true
     || result.dialog?.verificationRequired === true) return LOGIN_STATES.mfaRequired
   if (code === '-5000') return LOGIN_STATES.credentialsError
@@ -125,6 +130,7 @@ export function isLoginRetryable(state) {
  */
 export function loginFailureKind(state) {
   switch (state) {
+    case LOGIN_STATES.codeRejected: return 'code-rejected'
     case LOGIN_STATES.mfaRequired: return 'mfa'
     case LOGIN_STATES.credentialsError: return 'credentials'
     case LOGIN_STATES.locked: return 'locked'

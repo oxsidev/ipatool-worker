@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { useAppleAccountManager } from '../composables/useAppleAccountManager.js'
 import { backupAccounts } from '../utils/accountBackup.js'
 import { ensureInitialized, isUnlocked, loadAppleAccount, lockMasterPin, saveAppleAccount } from '../utils/credentials.js'
 
@@ -7,6 +8,7 @@ test('credential initialization shares a committed key and preserves legacy or c
   const prior = globalThis.indexedDB
   const stores = { meta: new Map(), apple: new Map() }
   let adds = 0
+  let failList = false
   globalThis.indexedDB = {
     open() {
       const request = { result: { transaction } }
@@ -21,6 +23,11 @@ test('credential initialization shares a committed key and preserves legacy or c
       oncomplete: () => {},
       onabort: () => {},
       objectStore: () => ({
+        getAllKeys() {
+          const request = { result: [...entries.keys()], error: new Error('test read failure') }
+          queueMicrotask(() => failList ? request.onerror() : request.onsuccess())
+          return request
+        },
         get(key) {
           const request = { result: entries.get(key) }
           queueMicrotask(() => request.onsuccess())
@@ -76,6 +83,24 @@ test('credential initialization shares a committed key and preserves legacy or c
     assert.equal(backups[0].ok, true)
     assert.equal(files.size, 1)
     assert.equal(adds, 1)
+
+    const corrupt = { email: 'corrupt@example.com', iv, ct: new Uint8Array(16) }
+    stores.apple.set(corrupt.email, corrupt)
+    await assert.rejects(loadAppleAccount(corrupt.email))
+    assert.equal(stores.apple.get(corrupt.email), corrupt)
+    assert.deepEqual(await loadAppleAccount(account.email), account)
+
+    const manager = useAppleAccountManager()
+    await manager.refreshState()
+    assert.deepEqual(manager.accounts.value, [account.email, corrupt.email])
+    failList = true
+    await assert.rejects(manager.refreshAccounts())
+    assert.match(manager.readError.value, /无法读取本地账号列表/)
+    assert.deepEqual(manager.accounts.value, [account.email, corrupt.email])
+    await assert.rejects(manager.getAccountCredentials(corrupt.email), /无法读取或解密/)
+    failList = false
+    await manager.refreshAccounts()
+    assert.equal(manager.readError.value, '')
 
     for (const meta of [{ id: 'master' }, { id: 'master', exportedKey: new Uint8Array(1) }]) {
       stores.meta.set('master', meta)
