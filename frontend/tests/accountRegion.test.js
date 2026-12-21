@@ -184,11 +184,16 @@ test('download history stores, lists, and clears without credentials', () => {
     version: '1',
     accountRegion: 'US',
     result: 'failed',
+    stage: 'cdn-fetch',
+    reason: '访问被拒绝（HTTP 403）',
   }, storage, () => '2026-01-03T00:00:00.000Z')
   const listed = listDownloadHistory(storage)
   assert.equal(listed.length, 2)
   assert.equal(listed[0].appName, 'Maps')
   assert.equal(listed[0].result, 'failed')
+  assert.equal(listed[0].stage, 'cdn-fetch')
+  assert.equal(listed[0].reason, '访问被拒绝（HTTP 403）')
+  assert.equal(listed[1].reason, undefined)
   assert.equal(listed[1].appName, 'WeChat')
   assert.equal(listed[1].version, '8.0.1')
   assert.equal(listed[1].accountRegion, 'CN')

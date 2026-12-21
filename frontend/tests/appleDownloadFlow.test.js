@@ -574,3 +574,62 @@ test('an uncertain purchase result is reported without replaying the POST', asyn
   }), /核对购买记录/)
   assert.equal(buys, 1)
 })
+
+test('a CORS-visible 206 with hidden Content-Range falls back before patching', async (t) => {
+  stubApple(t, () => ({ kind: 'download', plist: DOWNLOAD_OK.replace('https:', 'http:') }))
+  const fetchApple = globalThis.fetch
+  const cdnCalls = []
+  globalThis.fetch = async (input, init) => {
+    const url = String(input)
+    if (url.startsWith('https://cdn.example')) {
+      cdnCalls.push('direct')
+      return new Response(CDN_BYTES.slice(0, 1), { status: 206, headers: { 'content-length': '1' } })
+    }
+    if (url.startsWith('/apple/cdn')) {
+      cdnCalls.push('proxy')
+      assert.equal(new URL(url, 'https://worker.example').searchParams.get('url'), 'https://cdn.example/app.ipa')
+    }
+    return fetchApple(input, init)
+  }
+  const result = await runPipeline({
+    email: 'user@example.com',
+    appIdentifier: '414478124',
+    savedAuth: { dsPersonId: '1', passwordToken: 'mock', region: 'CN' },
+  })
+  assert.equal(result.downloadMode, 'proxy')
+  assert.deepEqual(cdnCalls, ['direct', 'proxy'])
+})
+
+test('an unsuccessful buy business status stops before a second download request', async (t) => {
+  const calls = stubApple(t, ({ payload, body }) => {
+    const kind = kindOf(payload.url, body)
+    return { kind, plist: kind === 'buy'
+      ? '<plist><dict><key>status</key><integer>1</integer></dict></plist>'
+      : NOT_PURCHASED }
+  })
+  await assert.rejects(runPipeline({
+    email: 'user@example.com',
+    appIdentifier: '414478124',
+    savedAuth: { dsPersonId: '1', passwordToken: 'mock', region: 'CN' },
+  }), error => error.stage === 'purchase' && error.message.includes('业务状态 1'))
+  assert.deepEqual(calls.map(call => call.kind), ['download', 'buy'])
+})
+
+test('CDN proxy denial reports stage and HTTP status before R2 initialization', async (t) => {
+  stubApple(t, () => ({ kind: 'download', plist: DOWNLOAD_OK }))
+  const fetchApple = globalThis.fetch
+  globalThis.fetch = async (input, init) => {
+    const url = String(input)
+    if (url.startsWith('https://cdn.example')) throw new TypeError('mock CORS failure')
+    if (url.startsWith('/apple/cdn')) return new Response('private upstream details', { status: 403 })
+    assert.equal(url.startsWith('/r2/'), false)
+    return fetchApple(input, init)
+  }
+  await assert.rejects(runPipeline({
+    email: 'user@example.com',
+    appIdentifier: '414478124',
+    savedAuth: { dsPersonId: '1', passwordToken: 'mock', region: 'CN' },
+  }), error => error.stage === 'cdn-fetch'
+    && /HTTP 403.*访问被拒绝/.test(error.message)
+    && !error.message.includes('private upstream details'))
+})
