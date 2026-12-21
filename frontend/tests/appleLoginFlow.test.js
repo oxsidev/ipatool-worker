@@ -165,7 +165,9 @@ test('proxy plist opens the code step, counts a rejected code and completes with
   const calls = stubFetch(t, (payload) => {
     if (payload.method === 'GET') return proxyReply(BAG)
     posts += 1
-    return proxyReply(posts < 3 ? BAD_LOGIN_PROMPT : AUTH_OK)
+    if (posts === 1) return proxyReply(BAD_LOGIN_PROMPT)
+    if (posts === 2) return proxyReply(BAD_LOGIN_PROMPT.replace('<dict>', '<dict><key>failureType</key><integer>-1007</integer>'))
+    return proxyReply(AUTH_OK)
   })
   const options = { store: new Store(), password: 'synthetic' }
   let state = await submitLogin({ ...initialLoginState(), email: 'user@example.com' }, options)

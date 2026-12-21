@@ -32,7 +32,7 @@ export const LOGIN_STATES = {
 }
 
 /** Apple's explicit verification-code failure types, as strings. */
-export const MFA_FAILURE_TYPES = new Set(['-1006', '-1007', 'mfaRequired', 'verificationRequired'])
+export const MFA_FAILURE_TYPES = new Set(['-1006', '-1007', '-22938', '-20101', 'mfaRequired', 'verificationRequired'])
 
 /** Dead-session codes: the stored token has to be replaced by a fresh login. */
 export const SESSION_FAILURE_TYPES = new Set(['2034', '2042'])
@@ -82,7 +82,7 @@ function isSuccess(result) {
   return Boolean(result.dsPersonId && result.passwordToken)
 }
 
-export function classifyAppleLoginState(result) {
+export function classifyAppleLoginState(result, { hasMfa = false } = {}) {
   if (result == null || typeof result !== 'object') return LOGIN_STATES.unknown
   if (result.sap || failureCode(result) === 'SapSigningError') return LOGIN_STATES.unknown
   if (result.loginState) return result.loginState
@@ -90,11 +90,11 @@ export function classifyAppleLoginState(result) {
 
   const text = failureText(result)
   const code = failureCode(result)
-  if (MFA_FAILURE_TYPES.has(code) || result.verificationRequired === true
+  if (MFA_FAILURE_TYPES.has(code) || /verificationCode|authCode/.test(code) || result.verificationRequired === true
     || result.dialog?.verificationRequired === true) return LOGIN_STATES.mfaRequired
   if (code === '-5000') return LOGIN_STATES.credentialsError
   if (SESSION_FAILURE_TYPES.has(code)) return LOGIN_STATES.unknown
-  if (result.needsMfa || (!code && /MZFinance\.BadLogin\.Configurator_message/i.test(text))) {
+  if (result.needsMfa || (!hasMfa && !code && /^MZFinance\.BadLogin\.Configurator[_.]message$/.test(String(result.customerMessage ?? result.dialog?.explanation ?? '').trim()))) {
     return LOGIN_STATES.mfaRequired
   }
   if (CREDENTIAL_MESSAGE.test(text)) return LOGIN_STATES.credentialsError

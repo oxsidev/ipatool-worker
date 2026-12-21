@@ -251,10 +251,10 @@ export function storefrontHeader(region) {
  * two-factor prompt comes back as `-1006` / `-1007` (or carries
  * `verificationRequired`), and only that is reported as `mfa`.
  */
-function withLoginState(result) {
+function withLoginState(result, hasMfa = false) {
   const appleCustomerMessage = result.customerMessage || result.dialog?.customerMessage
     || result.dialog?.explanation || result.dialog?.message || ''
-  const loginState = classifyAppleLoginState(result)
+  const loginState = classifyAppleLoginState(result, { hasMfa })
   return { ...result, appleCustomerMessage, loginState, needsMfa: loginState === LOGIN_STATES.mfaRequired }
 }
 
@@ -300,11 +300,8 @@ export function normalizeDownloadFailure(result) {
     result.failureType = '2042'
     return result
   }
-  if (
-    REDOWNLOAD_UNAVAILABLE_TEXT.test(customerMessage) ||
-    REDOWNLOAD_UNAVAILABLE_TEXT.test(dialogMessage) ||
-    REDOWNLOAD_UNAVAILABLE_TEXT.test(dialogExplanation)
-  ) {
+  if ([customerMessage, dialogMessage, dialogExplanation].some((text) =>
+    !/storefront|region|sign[ -]in|地区|登录/i.test(text) && REDOWNLOAD_UNAVAILABLE_TEXT.test(text))) {
     result.failureType = '9610'
     if (!customerMessage && dialogMessage) result.customerMessage = dialogMessage
   }
@@ -345,7 +342,7 @@ export class Store {
     }
     try {
       const match = /^p(\d+)-buy\.itunes\.apple\.com$/.exec(new URL(url).hostname)
-      if (match) this.pod = match[1]
+      if (match && validPod(match[1])) this.pod = match[1]
     } catch {
       // A non-buy host simply carries no pod information.
     }
@@ -550,7 +547,7 @@ export class Store {
     }
 
     const missing = ['dsPersonId', 'passwordToken'].filter((field) => !out[field])
-    const failure = withLoginState(out)
+    const failure = withLoginState(out, Boolean(cleanMfa))
     const messages = {
       [LOGIN_STATES.mfaRequired]: 'Apple 账号需要二次验证码',
       [LOGIN_STATES.credentialsError]: 'Apple ID 或密码不正确，请重新输入',
@@ -568,7 +565,7 @@ export class Store {
   async ensureLicense(appIdentifier, appVerId, authInfo, { signal } = {}) {
     const url = this._storeEndpoint('buyProduct')
     const fields = {
-      appExtVrsId: appVerId || '0',
+      appExtVrsId: String(appVerId || '0'),
       hasAskedToFulfillPreorder: 'true',
       buyWithoutAuthorization: 'true',
       hasDoneAgeCheck: 'true',
@@ -579,9 +576,9 @@ export class Store {
       price: '0',
       pricingParameters: 'STDQ',
       productType: 'C',
-      salableAdamId: appIdentifier,
+      salableAdamId: String(appIdentifier),
     }
-    if (appVerId) fields.externalVersionId = appVerId
+    if (appVerId) fields.externalVersionId = String(appVerId)
     const bodyXml = buildPlist(fields)
     const r = await proxyFetch({
       url,
@@ -603,16 +600,22 @@ export class Store {
   }
 
   async downloadProduct(appIdentifier, appVerId, authInfo, { signal } = {}) {
+    const rawId = String(appIdentifier)
+    if (!/^[0-9]+$/.test(rawId)) throw new TypeError('Apple app ID must be a positive integer')
+    const appId = BigInt(rawId)
+    if (appId <= 0n || appId > 9223372036854775807n) {
+      throw new TypeError('Apple app ID must be a positive integer')
+    }
     const url = this._storeEndpoint('volumeStoreDownloadProduct')
     const fields = {
       creditDisplay: '',
       guid: this.guid,
-      salableAdamId: appIdentifier,
-      // Apple expects the numeric app id here too; "0" means "no device
+      salableAdamId: appId,
+      // "0" means "no device
       // serial", which is what a Mac/Configurator client sends.
       serialNumber: '0',
     }
-    if (appVerId) fields.externalVersionId = appVerId
+    if (appVerId) fields.externalVersionId = String(appVerId)
     const bodyXml = buildPlist(fields)
     const r = await proxyFetch({
       url,
@@ -636,12 +639,12 @@ export class Store {
 function parseAppleResult(response) {
   let result
   try {
-    result = parsePlist(utf8(response.body))
+    result = parsePlist(utf8(response.body), { missing: null })
   } catch {
     // The parser error can contain Apple response data.
   }
   if (response.status >= 400 && !failureText(result) && classifyAppleLoginState(result) === LOGIN_STATES.unknown) throw upstreamError(response)
-  if (result && typeof result === 'object' && !Array.isArray(result) && Object.keys(result).length) return result
+  if (result && typeof result === 'object' && !Array.isArray(result)) return result
   throw new RequestError('unknown')
 }
 

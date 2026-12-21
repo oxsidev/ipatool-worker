@@ -355,7 +355,7 @@ test('the download request carries the fields Apple expects', async (t) => {
   await store.downloadProduct('284882215', '893559076', { dsPersonId: '1', passwordToken: 't', region: 'US' })
 
   const body = Buffer.from(calls[0].body, 'base64').toString()
-  assert.match(body, /<key>salableAdamId<\/key><string>284882215<\/string>/)
+  assert.match(body, /<key>salableAdamId<\/key><integer>284882215<\/integer>/)
   assert.match(body, /<key>serialNumber<\/key><string>0<\/string>/)
   assert.match(body, /<key>externalVersionId<\/key><string>893559076<\/string>/)
   assert.match(body, /<key>creditDisplay<\/key><string><\/string>/)
@@ -435,4 +435,38 @@ test('failed native fallback reports missing bag and auth fields', async (t) => 
     : proxyReply('', { status: 204 }))
   const result = await new Store().authenticate('user@example.com', 'mock-password', '')
   assert.match(result.customerMessage, /缺少 authenticateAccount.*缺少 dsPersonId、passwordToken（HTTP 204）/)
+})
+
+test('Configurator challenge is only inferred before a code was submitted', async (t) => {
+  noDocument(t)
+  stubFetch(t, (payload) => payload.method === 'GET'
+    ? proxyReply(BAG)
+    : proxyReply(buildPlist({ customerMessage: 'MZFinance.BadLogin.Configurator.message' })))
+  const store = new Store()
+  assert.equal((await store.authenticate('user@example.com', 'secret')).needsMfa, true)
+  assert.equal((await store.authenticate('user@example.com', 'secret', '123456')).loginState, 'credentials_error')
+})
+
+test('an empty download dictionary is an unknown download failure, not a purchase verdict', async (t) => {
+  noDocument(t)
+  stubFetch(t, () => proxyReply(buildPlist({})))
+  const result = await new Store().downloadProduct('123', undefined, {})
+  assert.equal(result._state, 'failure')
+  assert.match(result.customerMessage, /songList/)
+})
+
+test('5002 only becomes a missing license when Apple gives an ownership reason', async (t) => {
+  noDocument(t)
+  const replies = [
+    { failureType: '5002', songList: [] },
+    { failureType: '5002', customerMessage: 'Redownload unavailable with this Apple account' },
+    { failureType: '5002', customerMessage: 'Redownload unavailable with this Apple account in this storefront' },
+  ]
+  stubFetch(t, () => proxyReply(buildPlist(replies.shift())))
+  const store = new Store()
+  for (const expected of ['5002', '9610', '5002']) {
+    const result = await store.downloadProduct('123', undefined, {})
+    assert.equal(result._state, 'failure')
+    assert.equal(result.failureType, expected)
+  }
 })

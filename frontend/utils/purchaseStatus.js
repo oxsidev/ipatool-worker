@@ -1,3 +1,4 @@
+import { failureCode, SESSION_FAILURE_TYPES } from './appleLoginState.js'
 import { STORAGE_KEYS } from './storage.js'
 import { describeLoginFailure } from './loginFailureDetail.js'
 import { normalizeStorefront } from './regionIdentity.js'
@@ -66,8 +67,6 @@ function isTransientResult(result) {
 export function isPurchasedResult(result = {}) {
   if (result.purchased === true && result.needsPurchase !== true) return true
   if (result._state === 'success') return true
-  const failureType = String(result.failureType ?? '')
-  if (failureType === '2034') return true
   return Array.isArray(result.songList) && result.songList.length > 0 && result._state !== 'failure'
 }
 
@@ -99,6 +98,9 @@ export function isNotPurchasedResult(result = {}) {
 export function classifyPurchaseStatus(input) {
   const result = input && typeof input === 'object' ? input : {}
   if (isTransientResult(result)) return view('unknown')
+  if (SESSION_FAILURE_TYPES.has(failureCode(result))) {
+    return view('session-expired', describeLoginFailure({ failureType: '2042' }))
+  }
   if (isPurchasedResult(result)) return view('purchased')
   const detail = describeLoginFailure({ ...result, purpose: 'purchase-status' })
   if (detail.kind === 'region') return view('unknown', detail)

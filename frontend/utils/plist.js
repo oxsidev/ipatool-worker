@@ -24,6 +24,7 @@ function emit(value) {
   if (value === null || value === undefined) return '<string></string>'
   if (typeof value === 'string') return `<string>${escapeXml(value)}</string>`
   if (typeof value === 'boolean') return value ? '<true/>' : '<false/>'
+  if (typeof value === 'bigint') return `<integer>${value}</integer>`
   if (typeof value === 'number') {
     if (Number.isInteger(value)) return `<integer>${value}</integer>`
     return `<real>${value}</real>`
@@ -144,11 +145,11 @@ function normalizeBody(body) {
   return t
 }
 
-export function parsePlist(body) {
+export function parsePlist(body, { missing = {} } = {}) {
   const text = normalizeBody(body)
-  if (!text) return {}
+  if (!text) return missing
   const dom = getDomParser().parseFromString(text, 'text/xml')
   const root = dom.querySelector('plist > *') || dom.querySelector('dict')
-  if (!root) return {}
+  if (!root) return missing
   return parseNode(root)
 }

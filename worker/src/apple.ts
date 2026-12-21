@@ -201,7 +201,10 @@ export async function handleAppleProxy(req: Request, env: Env, sessionId?: strin
   // The login client resolves, validates and normalizes signed POST redirects.
   // Other Store POSTs still follow Apple pod redirects here.
   const redirectMode = (method === 'GET' || method === 'HEAD') ? 'follow' : 'manual'
-  const MAX_REDIRECTS = 4
+  const storeHost = /^(?:p[0-9]{1,4}-)?buy\.itunes\.apple\.com$/
+  const authenticatedStore = method === 'POST' && storeHost.test(target.hostname)
+    && /\/(?:buyProduct|volumeStoreDownloadProduct)\/?$/.test(target.pathname)
+  const MAX_REDIRECTS = authenticatedStore ? 5 : 4
 
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), 8_000)
@@ -225,7 +228,7 @@ export async function handleAppleProxy(req: Request, env: Env, sessionId?: strin
       } catch {
         break
       }
-      if (!next) break
+      if (!next || (authenticatedStore && !storeHost.test(next.hostname))) break
       await upstream.body?.cancel()
       finalUrl = next.toString()
       upstream = await fetch(finalUrl, {

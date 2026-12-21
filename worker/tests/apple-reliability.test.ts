@@ -118,3 +118,29 @@ it('caps a chunked body that declares no content-length', async () => {
   const response = await handleAppleProxy(request('GET'), env)
   expect(response.status).toBe(413)
 })
+
+it('preserves authenticated Store POSTs across buy pods and stops before other Apple hosts', async () => {
+  const first = 'https://p25-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/buyProduct'
+  const second = first.replace('p25-', 'p28-')
+  const fetchApple = vi.fn(async (url: string, init: RequestInit) => {
+    expect(init.method).toBe('POST')
+    expect(new Headers(init.headers).get('X-Token')).toBe('mock-token')
+    expect(new TextDecoder().decode(init.body as ArrayBuffer)).toBe('request bytes')
+    return new Response(null, {
+      status: 302,
+      headers: { Location: url === first ? second : 'https://init.itunes.apple.com/bag.xml' },
+    })
+  })
+  vi.stubGlobal('fetch', fetchApple)
+  const response = await handleAppleProxy(new Request('https://worker.example.com/apple/proxy', {
+    method: 'POST',
+    body: JSON.stringify({
+      url: first,
+      method: 'POST',
+      headers: { 'X-Token': 'mock-token' },
+      body: btoa('request bytes'),
+    }),
+  }), { APPLE_HOST_ALLOWLIST: 'p25-buy.itunes.apple.com,p28-buy.itunes.apple.com,init.itunes.apple.com' } as Env)
+  expect(fetchApple.mock.calls.map(([url]) => url)).toEqual([first, second])
+  expect(await response.json()).toMatchObject({ status: 302, finalUrl: second })
+})
