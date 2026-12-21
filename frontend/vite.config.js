@@ -38,6 +38,7 @@ export default defineConfig({
     proxy: {
       '/auth': adminProxy,
       '/api/webdav': adminProxy,
+      '/api/account-backups': adminProxy,
       '/wisp': workerProxy,
       '/r2': adminProxy,
       '/apple': workerProxy,

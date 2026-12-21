@@ -41,6 +41,14 @@ bucket_name = "ipatool"
 binding = "KV"
 id = ""
 
+[[durable_objects.bindings]]
+name = "ACCOUNT_BACKUP_WRITER"
+class_name = "AccountBackupWriter"
+
+[[migrations]]
+tag = "account-backup-writer-v1"
+new_sqlite_classes = ["AccountBackupWriter"]
+
 # 04:00 Beijing = 20:00 UTC.
 [triggers]
 crons = ["0 20 * * *"]

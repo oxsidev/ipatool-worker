@@ -1,3 +1,6 @@
+import { accountFilename, backupRegion } from '../../shared/accountBackupNames.js'
+export { accountFilename } from '../../shared/accountBackupNames.js'
+
 const FORMAT = 'ipatool-account'
 const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8', { fatal: true })
@@ -5,18 +8,6 @@ const legacyFilePattern = /^acct-[0-9a-f]{64}\.json$/
 const readableFilePattern = /^[A-Z]{2}-[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,135}\.json$/
 export const accountFilePattern = {
   test: name => legacyFilePattern.test(name) || readableFilePattern.test(name),
-}
-
-function backupRegion(region) {
-  return typeof region === 'string' && /^[a-z]{2}$/i.test(region.trim())
-    ? region.trim().toUpperCase()
-    : 'ZZ'
-}
-
-export function accountFilename(email, region) {
-  const prefix = email.split('@')[0].replace(/[^a-zA-Z0-9._-]+/g, '-')
-    .replace(/^\.+/, '').slice(0, 120).replace(/[.]+$/, '')
-  return `${backupRegion(region)}-${prefix || 'account'}.json`
 }
 
 function filenameSequence(name, base) {
@@ -187,14 +178,14 @@ export async function listBackups(dav) {
   return records
 }
 
-export async function previewRestore(records, selected, master) {
+export async function previewRestore(records, selected, master, loadFile) {
   const entries = []
   const failures = []
   for (const { name, file, error } of records) {
     if (!selected.has(name)) continue
     try {
       if (error) throw new Error(error)
-      entries.push(await decryptAccount(file, master))
+      entries.push(await decryptAccount(loadFile ? await loadFile(name, file) : file, master))
     } catch (err) {
       failures.push({ email: file?.email || name, ok: false, message: err.message })
     }

@@ -229,6 +229,17 @@
         </div>
 
         <p class="section-label">
+          KV 账号备份
+        </p>
+        <div class="settings-card">
+          <AccountBackup
+            kv
+            :ready="encryptionReady"
+            @restored="refreshRestoredAccounts"
+          />
+        </div>
+
+        <p class="section-label">
           外观
         </p>
         <div class="settings-card">

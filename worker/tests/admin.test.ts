@@ -1,6 +1,6 @@
 import bcrypt from 'bcryptjs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import worker from '../src/index'
+import worker, { AccountBackupWriter } from '../src/index'
 import type { Env } from '../src/types'
 
 vi.mock('../src/wisp', () => ({ handleWisp: vi.fn() }))
@@ -11,12 +11,18 @@ const ctx = { waitUntil: vi.fn() } as unknown as ExecutionContext
 function fixture() {
   const values = new Map<string, string>()
   const objects = new Map<string, number>()
+  const metadata = new Map<string, unknown>()
   const kv = {
     get: vi.fn(async (key: string) => values.get(key) ?? null),
-    put: vi.fn(async (key: string, value: string) => { values.set(key, value) }),
+    put: vi.fn(async (key: string, value: string, options?: { metadata?: unknown }) => {
+      values.set(key, value)
+      metadata.set(key, options?.metadata)
+    }),
     delete: vi.fn(async (key: string) => { values.delete(key) }),
-    list: vi.fn(async ({ prefix }: { prefix: string }) => ({
-      keys: [...values.keys()].filter(key => key.startsWith(prefix)).map(name => ({ name })),
+    list: vi.fn(async ({ prefix }: { prefix: string }): Promise<{
+      keys: { name: string; metadata: unknown }[]; list_complete: boolean; cursor?: string
+    }> => ({
+      keys: [...values.keys()].filter(key => key.startsWith(prefix)).map(name => ({ name, metadata: metadata.get(name) })),
       list_complete: true,
     })),
   }
@@ -36,6 +42,18 @@ function fixture() {
     KV: kv,
     R2: r2,
   } as unknown as Env
+  const owners = new Map<string, string>()
+  const writer = new AccountBackupWriter({ storage: {
+    get: async (keys: string | string[]) => typeof keys === 'string'
+      ? owners.get(keys)
+      : new Map(keys.filter(key => owners.has(key)).map(key => [key, owners.get(key)])),
+    put: async (key: string, value: string) => { owners.set(key, value) },
+    delete: async (key: string) => owners.delete(key),
+  } } as unknown as DurableObjectState, env)
+  env.ACCOUNT_BACKUP_WRITER = {
+    idFromName: () => ({}),
+    get: () => writer,
+  } as unknown as DurableObjectNamespace
   const request = (path: string, init?: RequestInit) => worker.fetch(new Request(site + path, init), env, ctx)
   const login = (password: unknown = 'local password', origin = site) => request('/auth/login', {
     method: 'POST',
@@ -214,4 +232,125 @@ it('limits archive requests to one page and resumes with the opaque cursor', asy
   const second = await request('/r2/list?cursor=next%2Bpage%3D', { headers })
   expect(await second.json()).toMatchObject({ assets: [{ assetId: 'one' }], nextCursor: null })
   expect(kv.list).toHaveBeenLastCalledWith({ prefix: 'asset:', limit: 100, cursor: 'next+page=' })
+})
+
+describe('KV account backups', () => {
+  const path = '/api/account-backups'
+  const prefix = 'account-backup:'
+  const backup = (email: string) => ({
+    format: 'ipatool-account', version: 1, email, region: 'US',
+    updatedAt: '2026-12-21T00:00:00.000Z',
+    salt: btoa('s'.repeat(16)), iv: btoa('i'.repeat(12)), ciphertext: btoa('c'.repeat(32)),
+  })
+
+  it('requires a session for list, write, read and delete', async () => {
+    const { request, kv } = fixture()
+    for (const [method, target] of [
+      ['GET', path], ['PUT', path], ['GET', path + '/backup'], ['DELETE', path + '/backup'],
+    ]) {
+      expect((await request(target, { method })).status).toBe(401)
+    }
+    expect(kv.list).not.toHaveBeenCalled()
+    expect(kv.put).not.toHaveBeenCalled()
+    expect(kv.delete).not.toHaveBeenCalled()
+  })
+
+  it('writes direct, collision-safe keys and lists metadata using the dedicated prefix', async () => {
+    const { request, authenticate, values, kv } = fixture()
+    const headers = { ...await authenticate(), origin: site, 'content-type': 'application/json' }
+    const first = backup('a+b@example.com')
+    const second = backup('a-b@another.example')
+    const put = (file: unknown) => request(path, { method: 'PUT', headers, body: JSON.stringify(file) })
+    values.set('unrelated-key', 'unrelated-value')
+
+    const responses = await Promise.all([put(first), put(second)])
+    const [a, b] = await Promise.all(responses.map(async response => {
+      expect(response.status).toBe(201)
+      return await response.json() as { name: string }
+    }))
+    expect(a.name).toBe('US-a-b.json')
+    expect(b.name).toBe('US-a-b-2.json')
+    expect(JSON.parse(values.get(prefix + a.name)!)).toEqual(first)
+    expect(JSON.parse(values.get(prefix + b.name)!)).toEqual(second)
+    expect(await (await put(backup('a-b@third.example'))).json()).toEqual({ name: 'US-a-b-3.json' })
+    expect(await (await put(first)).json()).toEqual(a)
+    expect(kv.list).not.toHaveBeenCalled()
+
+    const page = await request(path, { headers })
+    expect(page.headers.get('cache-control')).toBe('no-store')
+    const { ciphertext, salt, iv, ...meta } = first
+    expect(await page.json()).toMatchObject({
+      records: expect.arrayContaining([{ name: a.name, file: meta }]), cursor: null,
+    })
+    expect(kv.list).toHaveBeenCalledTimes(1)
+    expect(kv.list).toHaveBeenCalledWith({ prefix, limit: 100, cursor: undefined })
+
+    const target = path + '/' + a.name
+    expect(await (await request(target, { headers })).json()).toEqual(first)
+    expect((await request(target, { method: 'DELETE', headers })).status).toBe(204)
+    expect((await request(target, { headers })).status).toBe(404)
+    expect(await (await put(second)).json()).toEqual(b)
+    const overlap = backup('a-b-2@example.com')
+    expect(await (await put(overlap)).json()).toEqual({ name: 'US-a-b-2-2.json' })
+    expect(JSON.parse(values.get(prefix + b.name)!)).toEqual(second)
+    expect(kv.list).toHaveBeenCalledTimes(1)
+    expect(values.get('unrelated-key')).toBe('unrelated-value')
+  })
+
+  it('bounds collision lookups and preserves unregistered keys', async () => {
+    const { request, authenticate, values, kv } = fixture()
+    const headers = { ...await authenticate(), origin: site, 'content-type': 'application/json' }
+    const keys = Array.from({ length: 32 }, (_, i) =>
+      prefix + (i === 0 ? 'US-full.json' : `US-full-${i + 1}.json`))
+    for (const key of keys) values.set(key, 'existing')
+    const legacy = 'US-full-' + 'a'.repeat(64) + '.json'
+    values.set(prefix + legacy, 'legacy')
+    expect((await request(path + '/' + legacy, { method: 'DELETE', headers })).status).toBe(204)
+    expect(kv.delete).not.toHaveBeenCalled()
+    kv.get.mockClear()
+    kv.put.mockClear()
+    const response = await request(path, {
+      method: 'PUT', headers, body: JSON.stringify(backup('full@example.com')),
+    })
+    expect(response.status).toBe(409)
+    expect(kv.get.mock.calls.filter(([key]) => key.startsWith(prefix))).toEqual(keys.map(key => [key]))
+    expect(kv.put).not.toHaveBeenCalled()
+    expect(kv.list).not.toHaveBeenCalled()
+    expect(values.get(prefix + legacy)).toBe('legacy')
+    for (const key of keys) expect(values.get(key)).toBe('existing')
+  })
+
+  it('returns a cursor even when a KV page is empty', async () => {
+    const { request, authenticate, kv } = fixture()
+    const headers = await authenticate()
+    kv.list.mockResolvedValueOnce({ keys: [], list_complete: false, cursor: 'next==' })
+    expect(await (await request(path, { headers })).json()).toEqual({ records: [], cursor: 'next==' })
+    expect(await (await request(path + '?cursor=next%3D%3D', { headers })).json()).toEqual({
+      records: [], cursor: null,
+    })
+    expect(kv.list).toHaveBeenCalledTimes(2)
+    expect(kv.list).toHaveBeenLastCalledWith({ prefix, limit: 100, cursor: 'next==' })
+  })
+
+  it('rejects invalid keys, unexpected fields, invalid envelopes and oversized requests', async () => {
+    const { request, authenticate, kv } = fixture()
+    const headers = { ...await authenticate(), origin: site, 'content-type': 'application/json' }
+    kv.put.mockClear()
+    for (const name of ['unrelated-key', 'nested/backup', '%2e%2e%2fsession', 'session%3aid', 'US-' + 'a'.repeat(124) + '.json']) {
+      expect((await request(path + '/' + name, { method: 'DELETE', headers })).status).toBe(400)
+    }
+    expect(kv.delete).not.toHaveBeenCalled()
+    const file = backup('test@example.com')
+    for (const body of [
+      'null', '[{}]', '{bad-json', JSON.stringify({ ...file, password: 'unexpected' }),
+      JSON.stringify({ ...file, region: '../US' }), JSON.stringify({ ...file, email: 'invalid' }),
+      JSON.stringify({ ...file, updatedAt: '2026-02-31T00:00:00.000Z' }),
+      JSON.stringify({ ...file, iv: 'bad' }),
+    ]) {
+      expect((await request(path, { method: 'PUT', headers, body })).status).toBe(400)
+    }
+    const body = JSON.stringify({ ...file, ciphertext: 'x'.repeat(16 * 1024) })
+    expect((await request(path, { method: 'PUT', headers, body })).status).toBe(413)
+    expect(kv.put).not.toHaveBeenCalled()
+  })
 })
