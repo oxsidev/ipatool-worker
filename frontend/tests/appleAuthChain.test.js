@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { initialLoginState, submitLogin } from '../utils/appleLoginFlow.js'
 import { Store, storefrontHeader } from '../utils/appleApi.js'
 import { parsePlist, setXmlParser, buildPlist } from '../utils/plist.js'
 
@@ -446,6 +447,37 @@ test('Configurator challenge is only inferred before a code was submitted', asyn
   assert.equal((await store.authenticate('user@example.com', 'secret')).needsMfa, true)
   assert.equal((await store.authenticate('user@example.com', 'secret', '123456')).loginState, 'credentials_error')
 })
+
+for (const [label, challenge] of [
+  ['top-level Configurator marker', { customerMessage: 'MZFinance.BadLogin.Configurator_message' }],
+  ['nested Configurator marker', {
+    customerMessage: '',
+    dialog: { message: 'Apple: mzfinance.badlogin.configurator_message.' },
+  }],
+  ['Configurator metrics marker', { metrics: { messageCode: 'MZFinance.BadLogin.Configurator_message' } }],
+  ...[-1006, -1007, -22938, -20101].map((failureType) => [String(failureType), { failureType }]),
+]) {
+  test(`sign-in opens the code step for ${label}`, async (t) => {
+    noDocument(t)
+    const calls = stubFetch(t, (payload) => {
+      if (payload.method === 'GET') return proxyReply(BAG)
+      const body = parsePlist(Buffer.from(payload.body, 'base64').toString())
+      return body.attempt === '4' ? proxyReply(buildPlist(challenge)) : proxyReply(AUTH_OK)
+    })
+    const options = { store: new Store(), password: 'mock-password' }
+    const first = await submitLogin({ ...initialLoginState(), email: 'user@example.com' }, options)
+    assert.equal(first.step, 'code')
+    assert.equal(calls.length, 2)
+    assert.equal(calls[1].sapSignature, true)
+    assert.equal(parsePlist(Buffer.from(calls[1].body, 'base64').toString()).password, 'mock-password')
+
+    const second = await submitLogin(first, { ...options, code: '123456' })
+    assert.equal(second.step, 'done')
+    assert.equal(calls.length, 4)
+    assert.equal(calls[3].sapSignature, true)
+    assert.equal(parsePlist(Buffer.from(calls[3].body, 'base64').toString()).password, 'mock-password123456')
+  })
+}
 
 test('an empty download dictionary is an unknown download failure, not a purchase verdict', async (t) => {
   noDocument(t)
