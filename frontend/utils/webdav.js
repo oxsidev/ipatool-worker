@@ -65,7 +65,7 @@ export function createDav({ url, username, password, directory }, request = fetc
     return new Error(`WebDAV ${method} 失败（HTTP ${status}）`)
   }
 
-  async function send(method, target, { depth = 0, body, allow = [] } = {}) {
+  async function send(method, target, { depth = 0, body, allow = [], createOnly = false } = {}) {
     let response
     try {
       response = await request('/api/webdav', {
@@ -76,6 +76,7 @@ export function createDav({ url, username, password, directory }, request = fetc
           'x-dav-url': target.href,
           'x-dav-authorization': authorization,
           'x-dav-depth': String(depth),
+          ...(createOnly ? { 'x-dav-if-none-match': '*' } : {}),
         },
         body,
       })
@@ -123,8 +124,11 @@ export function createDav({ url, username, password, directory }, request = fetc
         if (!response.ok && !(await exists(target))) throw fail('MKCOL', response.status)
       }
     },
-    async put(name, data) {
-      await send('PUT', new URL(name, folder), { body: JSON.stringify(data) })
+    async put(name, data, { createOnly = false } = {}) {
+      const response = await send('PUT', new URL(name, folder), {
+        body: JSON.stringify(data), createOnly, allow: createOnly ? [412] : [],
+      })
+      return response.ok
     },
     async list() {
       const response = await send('PROPFIND', folder, { depth: 1, allow: [404] })

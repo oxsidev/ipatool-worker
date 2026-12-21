@@ -71,6 +71,10 @@ export async function handleWebDav(request: Request, fetchUpstream = fetch): Pro
 
   const method = request.headers.get('x-dav-method') || ''
   const authorization = request.headers.get('x-dav-authorization') || ''
+  const ifNoneMatch = request.headers.get('x-dav-if-none-match')
+  if (ifNoneMatch !== null && (method !== 'PUT' || ifNoneMatch !== '*')) {
+    return error(400, 'Invalid WebDAV request')
+  }
   const depth = request.headers.get('x-dav-depth') || '0'
   if (!METHODS.has(method) || !/^Basic [A-Za-z0-9+/]+={0,2}$/.test(authorization) ||
     (depth !== '0' && depth !== '1')) return error(400, 'Invalid WebDAV request')
@@ -89,6 +93,8 @@ export async function handleWebDav(request: Request, fetchUpstream = fetch): Pro
     const upstreamHeaders = new Headers({ authorization })
     if (method === 'PROPFIND') upstreamHeaders.set('depth', depth)
     if (method === 'PUT') upstreamHeaders.set('content-type', 'application/json')
+
+    if (ifNoneMatch) upstreamHeaders.set('if-none-match', ifNoneMatch)
 
     const upstream = await fetchUpstream(url, {
       method,

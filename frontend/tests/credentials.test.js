@@ -69,6 +69,7 @@ test('credential initialization shares a committed key and preserves legacy or c
     const files = new Map()
     const dav = {
       async ensureDirectory() {},
+      async list() { return [...files.keys()] },
       async put(name, file) { files.set(name, file) },
     }
     const backups = await backupAccounts([account.email], loadAppleAccount, dav, 'synthetic-master')
