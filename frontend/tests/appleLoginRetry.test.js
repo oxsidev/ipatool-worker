@@ -28,7 +28,7 @@ test('credential, lock, verification, SAP, and unknown failures stop immediately
     [{ needsMfa: true, customerMessage: 'Apple 账号需要二次验证码' }, 'mfa'],
     [{ customerMessage: 'Verification code required', status: 429 }, 'mfa'],
     [{ failureType: 'SapSigningError', status: 502 }, 'unknown'],
-    [{ failureType: 'Unexpected', status: 403 }, 'unknown'],
+    [{ failureType: 'Unexpected', status: 403 }, 'forbidden'],
   ]) {
     assert.equal(classifyAppleLoginFailure(failure), kind)
     let calls = 0

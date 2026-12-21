@@ -547,7 +547,7 @@ for (const [candidate, expected] of [
     const store = new Store()
     assert.equal((await store.authenticate('user@example.com', 'mock-password', ''))._state, 'success')
     const url = new URL(expected)
-    if (!url.searchParams.has('guid')) url.searchParams.set('guid', store.guid)
+    url.searchParams.set('guid', store.guid)
     assert.equal(calls[1].url, url.href)
   })
 }
@@ -592,3 +592,58 @@ for (const outcome of ['success', 'challenge', 'code 404', '404']) {
     }
   })
 }
+
+for (const [label, response, step, diagnostic] of [
+  ['success', () => proxyReply(AUTH_OK), 'done', /^$/],
+  ['404', () => proxyReply('', { status: 404 }), 'failed', /密码步骤.*HTTP 404.*原生登录主机/],
+  ['challenge', () => proxyReply(buildPlist({ failureType: -1006 })), 'code', /密码步骤.*HTTP 200.*Apple -1006.*mfa/],
+  ['refusal', () => proxyReply(buildPlist({ failureType: -5000 })), 'failed', /密码步骤.*HTTP 200.*Apple -5000.*credentials/],
+  ['parse failure', () => proxyReply('invalid plist'), 'failed', /密码步骤.*HTTP 200.*ParseError/],
+  ['tokens on forbidden response', () => proxyReply(AUTH_OK, { status: 403 }), 'failed', /密码步骤.*HTTP 403.*auth/],
+  ['rate limit', () => proxyReply('', { status: 429, headers: { 'retry-after': '120' } }), 'failed', /密码步骤.*HTTP 429.*rate_limit/],
+  ['timeout', () => Response.json({}, { status: 504 }), 'failed', /密码步骤.*HTTP 504.*timeout/],
+  ['proxy response malformed', () => Response.json({}), 'failed', /密码步骤.*HTTP 200.*parse/],
+  ['network', () => { throw new TypeError('mock-password') }, 'failed', /密码步骤.*HTTP —.*network/],
+]) {
+  test(`Settings password flow after a relative bag endpoint returns 404: ${label}`, async (t) => {
+    noDocument(t)
+    const calls = stubFetch(t, (payload, count) => {
+      if (count === 1) return proxyReply(buildPlist({
+        urlBag: { authenticateAccount: '/WebObjects/MZFinance.woa/wa/authenticate?guid=stale&channel=store' },
+      }))
+      if (count === 2) return proxyReply('', { status: 404 })
+      return response()
+    })
+    const store = new Store()
+    const result = await submitLogin({ ...initialLoginState(), email: 'mock@example.test' }, {
+      store, password: 'mock-password',
+    })
+    assert.equal(result.step, step)
+    assert.equal(result.submitting, false)
+    const currentDiagnostic = step === 'code' ? result.challengeDiagnostic : result.diagnostic
+    assert.match(currentDiagnostic, diagnostic)
+    assert.doesNotMatch(currentDiagnostic, /mock-password|mock@example/)
+    assert.equal(new URL(calls[1].url).hostname, 'buy.itunes.apple.com')
+    assert.equal(new URL(calls[1].url).searchParams.get('channel'), 'store')
+    for (const call of calls.slice(1)) {
+      const fields = parsePlist(Buffer.from(call.body, 'base64').toString())
+      assert.equal(fields.attempt, '4')
+      assert.equal(fields.guid, new URL(call.url).searchParams.get('guid'))
+      assert.equal(call.sapSignature, true)
+      assert.equal(call.headers['Content-Type'], 'application/x-apple-plist')
+    }
+    assert.equal(new URL(calls[2].url).pathname, '/auth/v1/native/fast/')
+    if (step === 'failed') assert.match(result.error, /bag.*HTTP 404/)
+  })
+}
+
+test('a site proxy 404 on discovery is surfaced without posting the password', async (t) => {
+  noDocument(t)
+  const calls = stubFetch(t, () => new Response(null, { status: 404 }))
+  const result = await submitLogin({ ...initialLoginState(), email: 'mock@example.test' }, {
+    password: 'mock-password',
+  })
+  assert.equal(result.step, 'failed')
+  assert.match(result.diagnostic, /HTTP 404.*bag 服务.*站点代理/)
+  assert.equal(calls.length, 1)
+})

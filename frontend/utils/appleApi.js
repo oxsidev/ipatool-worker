@@ -107,6 +107,7 @@ function base64ToBytes(b64) {
 // to sign — never a signature computed here.
 async function proxyFetch({ url, method = 'GET', headers = {}, bodyBytes, sapSignature = false, signal: externalSignal, replaySafe }) {
   return appleRequest(async (signal) => {
+    externalSignal?.throwIfAborted()
     const resp = await fetch('/apple/proxy', {
       method: 'POST',
       credentials: 'include',
@@ -137,7 +138,10 @@ async function proxyFetch({ url, method = 'GET', headers = {}, bodyBytes, sapSig
       err.retryAfter ??= resp.headers.get('Retry-After')
       throw err
     }
-    const json = await resp.json()
+    const json = await resp.json().catch(() => null)
+    if (!Number.isInteger(json?.status) || json.status < 100 || json.status > 599) {
+      throw new RequestError('parse', resp.status)
+    }
     const result = {
       status: json.status,
       headers: json.headers || {},
@@ -150,7 +154,7 @@ async function proxyFetch({ url, method = 'GET', headers = {}, bodyBytes, sapSig
     if (result.status === 429) throw upstreamError(result)
     return {
       ...result,
-      body: json.body ? base64ToBytes(json.body) : new Uint8Array(),
+      body: decodeProxyBody(json.body, result.status),
     }
   }, replaySafe ?? (method === 'GET' || method === 'HEAD')).catch((error) => {
     // The retry loop wraps anything that is not a RequestError into a generic
@@ -161,6 +165,16 @@ async function proxyFetch({ url, method = 'GET', headers = {}, bodyBytes, sapSig
     }
     throw error
   })
+}
+
+function decodeProxyBody(body, status) {
+  try {
+    return body ? base64ToBytes(body) : new Uint8Array()
+  } catch {
+    // Preserve the upstream status so routing failures can still be handled.
+    if (status >= 400) return new Uint8Array()
+    throw new RequestError('parse', status)
+  }
 }
 
 function upstreamError({ status, headers }) {
@@ -206,7 +220,7 @@ function generateGuid() {
 function ensureGuidQuery(endpoint, guid) {
   const url = new URL(endpoint)
   url.hash = ''
-  if (!url.searchParams.has('guid')) url.searchParams.set('guid', guid)
+  url.searchParams.set('guid', guid)
   return url.toString()
 }
 
@@ -416,13 +430,18 @@ export class Store {
     const challenge = cleanMfa && this.authChallenge?.email === email ? this.authChallenge : null
     this.authChallenge = null
     let discovery
+    const annotate = (error, targetHost, fallback) => Object.assign(error, {
+      targetHost,
+      fallback,
+    })
     try {
       discovery = challenge || await this._resolveAuthEndpoint(signal)
     } catch (e) {
       signal?.throwIfAborted()
-      if (e instanceof RequestError && ['rate_limit', 'timeout', 'auth'].includes(e.code)) throw e
-      if (e.status === 429) throw e
-      discovery = { reason: e.status ? `bag 请求失败（HTTP ${e.status}）` : 'bag 请求失败' }
+      if (e instanceof RequestError && (e.proxy || ['rate_limit', 'timeout'].includes(e.code))) {
+        throw annotate(e, 'bag 服务')
+      }
+      discovery = { reason: e.status ? `bag 请求失败（HTTP ${e.status}）` : e.code === 'network' ? 'bag 网络连接失败' : 'bag 请求失败' }
     }
     const nativeFallback = ensureGuidQuery('https://auth.itunes.apple.com/auth/v1/native/fast/', this.guid)
     let url = discovery.endpoint ? ensureGuidQuery(discovery.endpoint, this.guid) : nativeFallback
@@ -436,10 +455,12 @@ export class Store {
       failureType,
       httpStatus: status,
       targetHost: hostCategory(),
+      fallback: fallbackReason,
       customerMessage: `${fallbackReason ? fallbackReason + '，已尝试原生登录。' : ''}Apple ${phase}${reason}（HTTP ${status}），目标：${hostCategory()}`,
     })
     const loginHttpError = (response) => {
       const error = upstreamError(response)
+      annotate(error, hostCategory(), fallbackReason)
       error.loginDiagnostic = loginFailure('RequestError', response.status, '请求失败').customerMessage
       error.message = error.loginDiagnostic
       return error
@@ -484,6 +505,7 @@ export class Store {
       } catch (e) {
         if (signal?.aborted) throw e
         if (!e.sap) {
+          annotate(e, hostCategory(), fallbackReason)
           if (e instanceof RequestError && e.status) {
             e.loginDiagnostic = loginFailure('RequestError', e.status, '请求失败').customerMessage
               + (e.proxy ? '（站点代理）' : '')
@@ -491,7 +513,7 @@ export class Store {
           }
           throw e
         }
-        return { _state: 'failure', failureType: 'SapSigningError', httpStatus: e.status, sap: true }
+        return { _state: 'failure', failureType: 'SapSigningError', httpStatus: e.status, sap: true, targetHost: hostCategory(), fallback: fallbackReason }
       }
 
       this._observePod(r.headers, r.finalUrl || url)
@@ -513,7 +535,7 @@ export class Store {
           return loginFailure('RedirectError', r.status, '收到不支持的重定向状态')
         }
         if (!location) {
-          if (r.status === 301 && !challenge && isBuyHost(new URL(url).hostname) && !visited.has(nativeFallback)) {
+          if (r.status === 301 && !cleanMfa && isBuyHost(new URL(url).hostname) && !visited.has(nativeFallback)) {
             fallbackReason = '旧版登录端点返回 HTTP 301，缺少 Location'
             url = nativeFallback
             visited.add(url)
@@ -553,13 +575,14 @@ export class Store {
       if (!result || typeof result !== 'object' || Array.isArray(result)) {
         return loginFailure('ParseError', r.status, '响应无法解析 plist')
       }
+      if (r.status >= 400 && result.dsPersonId && result.passwordToken) throw loginHttpError(r)
       lastResult = result
       lastStatus = r.status
 
-      // Apple sometimes answers the first sign-in with https://-5000 even for a
+      // Apple sometimes answers the first sign-in with -5000 even for a
       // correct password; replaying once is the documented workaround. A
       // verification-code reply is not retried — that needs the user's code.
-      if (round === 1 && failureCode(result) === '-5000' && !cleanMfa
+      if (round === 1 && r.status < 400 && failureCode(result) === '-5000' && !cleanMfa
         && classifyAppleLoginState(result) === LOGIN_STATES.credentialsError) continue
       break
     }
@@ -598,9 +621,12 @@ export class Store {
       ...failure,
       httpStatus: lastStatus,
       targetHost: hostCategory(),
+      fallback: fallbackReason,
       _state: 'failure',
       customerMessage: messages[failure.loginState] || failure.appleCustomerMessage
         || loginFailure('MissingCredentials', lastStatus, `响应缺少 ${missing.join('、')}`).customerMessage,
+      ...(!failureCode(failure) && !failure.appleCustomerMessage && failure.loginState === LOGIN_STATES.unknown
+        ? { failureType: 'MissingCredentials' } : {}),
     }
   }
 

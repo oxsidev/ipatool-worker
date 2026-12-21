@@ -30,3 +30,29 @@ test('app results and version rows can be activated from the keyboard', async ()
   assert.match(download.template.content, /<button[^>]*v-for="app in searchResults"[^>]*@click="selectApp\(app\)"/)
   assert.match(versions.template.content, /<button[^>]*v-for="ver in versions"[^>]*:aria-pressed[^>]*@click="selectVersion\(ver.id\)"/)
 })
+
+test('Settings keeps the previous login diagnostic and success visible with the form closed', async () => {
+  const { template, scriptSetup } = await readComponent('SettingsShell')
+  assert.match(template.content, /<\/div>\s*<p v-if="addForm.success"[\s\S]*v-if="lastLoginDiagnostic && !addForm.error"/)
+  assert.match(scriptSetup.content, /ref\(readSettingsLoginDiagnostic\(\)\)/)
+  assert.match(scriptSetup.content, /onDeactivated\(cancelActiveLogin\)/)
+  assert.match(scriptSetup.content, /onBeforeUnmount\(cancelActiveLogin\)/)
+})
+
+test('Settings can read a retained diagnostic after remount and clear it after success', async (t) => {
+  const { readSettingsLoginDiagnostic, writeSettingsLoginDiagnostic } =
+    await import('../utils/settingsLoginDiagnostic.js')
+  const entries = new Map()
+  globalThis.localStorage = {
+    getItem: (key) => entries.get(key),
+    setItem: (key, value) => entries.set(key, value),
+    removeItem: (key) => entries.delete(key),
+  }
+  t.after(() => { delete globalThis.localStorage })
+  const message = 'Apple 密码步骤失败（HTTP 404，Apple —，unknown）'
+  writeSettingsLoginDiagnostic(message)
+  assert.equal(readSettingsLoginDiagnostic(), message)
+  assert.deepEqual([...entries.values()], [message])
+  writeSettingsLoginDiagnostic('')
+  assert.equal(readSettingsLoginDiagnostic(), '')
+})

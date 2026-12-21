@@ -1,10 +1,10 @@
-import { LOGIN_STATES, classifyAppleLoginState } from './appleLoginState.js'
+import { failureCode, LOGIN_STATES, classifyAppleLoginState } from './appleLoginState.js'
 
 export const MAX_LOGIN_RETRIES = 3
 export const MAX_LOGIN_WAIT_MS = 10_000
 
 export function classifyAppleLoginFailure(result = {}) {
-  const { status, network, proxy } = result
+  const { status = result.httpStatus, network, proxy } = result
   const structured = classifyAppleLoginState(result)
   if (structured === LOGIN_STATES.codeRejected) return 'code-rejected'
   if (structured === LOGIN_STATES.mfaRequired) return 'mfa'
@@ -12,9 +12,10 @@ export function classifyAppleLoginFailure(result = {}) {
   if (structured === LOGIN_STATES.credentialsError) return 'credentials'
   if (structured === LOGIN_STATES.regionMismatch) return 'region'
   if (result.sap || result.failureType === 'SapSigningError') return 'unknown'
-  if (status === 429) return 'rate-limit'
+  if (status === 429 || failureCode(result) === '-8') return 'rate-limit'
   if (network || (status >= 500 && status < 600)) return 'temporary'
   if (status === 401) return proxy ? 'proxy-session' : 'credentials'
+  if (status === 403) return 'forbidden'
   return 'unknown'
 }
 
@@ -45,6 +46,7 @@ function waitForRetry(ms, signal) {
 const hints = {
   credentials: '请检查 Apple ID 和密码后重试',
   'proxy-session': '站点会话已失效，请重新登录站点后重试',
+  forbidden: 'Apple 登录请求被拒绝，请检查登录请求详情后重试',
   locked: 'Apple 账号已锁定或停用，请先通过 Apple 恢复账号',
   mfa: '需要二次验证码，请输入 6 位验证码后重试',
   'rate-limit': 'Apple 登录请求过多，请等待限流解除后再试',
