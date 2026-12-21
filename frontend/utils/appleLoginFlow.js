@@ -33,7 +33,9 @@ export const LOGIN_STEPS = {
 }
 
 export function normalizeCode(value) {
-  return String(value || '').replace(/\s+/g, '')
+  return typeof value === 'string' || typeof value === 'number'
+    ? String(value).replace(/\s+/g, '')
+    : ''
 }
 
 export function isCompleteCode(value) {
@@ -53,6 +55,7 @@ export function initialLoginState() {
     retryable: false,
     auth: null,
     detail: null,
+    diagnostic: '',
   }
 }
 
@@ -77,13 +80,16 @@ export function codeStep(state, error) {
 
 function failureStep(state, result, phase) {
   const detail = describeLoginFailure(result)
-  const message = result?.loginDiagnostic || loginFailureText(result)
+  const marker = appleDiagnostic(result)
+  const diagnostic = `Apple ${phase}失败：${result?.loginDiagnostic || loginFailureText(result)}（${marker}）`
+  const message = result?.loginDiagnostic || [result?.fallback, loginFailureText(result)].filter(Boolean).join('，')
   return finished(state, {
     step: LOGIN_STEPS.failed,
     challengeActive: false,
     state: detail.kind,
-    error: `Apple ${phase}失败：${message}（${appleDiagnostic(result)}）`,
-    retryable: ['temporary', 'rate-limit'].includes(detail.kind) || Boolean(result?.network),
+    error: `Apple ${phase}失败：${message}（${marker}）`,
+    diagnostic,
+    retryable: ['temporary', 'rate-limit', 'timeout'].includes(detail.kind) || Boolean(result?.network),
     detail,
   })
 }
@@ -95,6 +101,7 @@ function expiredChallenge(state, result) {
     email: state.email,
     state: LOGIN_STATES.mfaRequired,
     error: `验证码验证已尝试 ${MAX_CODE_ATTEMPTS} 次，请从第一步重新输入账号和密码，Apple 会推送新的验证码${result ? `（${appleDiagnostic(result)}）` : ''}`,
+    diagnostic: `Apple 验证码步骤失败：验证码尝试次数已用完（${appleDiagnostic(result)}）`,
     retryable: false,
     detail: null,
   }
@@ -104,14 +111,14 @@ function expiredChallenge(state, result) {
  * Settings / add-account entry point. Submits whatever the current step needs:
  * credentials from a clean step, the code while the challenge is open.
  */
-export async function submitLogin(state, { store = new Store(), password, code = '', signal, onRetry, sleep, now } = {}) {
+export async function submitLogin(state, { store, password, code = '', signal, onRetry, sleep, now } = {}) {
   if (state.submitting) return state
-  let next = { ...state, submitting: true, error: '', retryable: false, detail: null }
+  let next = { ...state, submitting: true, error: '', retryable: false, detail: null, diagnostic: '' }
   const inCodeStep = state.step === LOGIN_STEPS.code && state.challengeActive
   const currentCode = inCodeStep ? normalizeCode(code) : ''
 
   if (inCodeStep && !isCompleteCode(currentCode)) {
-    return finished(next, { error: '请输入受信任设备上收到的 6 位验证码', retryable: false })
+    return finished(next, { error: 'Apple 验证码步骤：请输入受信任设备上收到的 6 位验证码（HTTP —，Apple —，validation）', retryable: false })
   }
   if (inCodeStep && state.codeAttempts >= MAX_CODE_ATTEMPTS) return expiredChallenge(next)
 
@@ -123,6 +130,7 @@ export async function submitLogin(state, { store = new Store(), password, code =
 
   const phase = inCodeStep ? '验证码步骤' : '密码步骤'
   try {
+    store ??= new Store()
     const attempt = () => store.authenticate(next.email, password, currentCode, { signal })
     const result = inCodeStep ? await attempt() : await retryTransientAppleLogin(attempt, { signal, onRetry, sleep, now })
     signal?.throwIfAborted()
@@ -151,9 +159,13 @@ export async function submitLogin(state, { store = new Store(), password, code =
       const message = outcome === LOGIN_STATES.codeRejected
         ? '验证码不正确或已过期'
         : 'Apple 再次要求验证码'
-      return codeStep(codeState, inCodeStep
-        ? `${message}，还可再试 ${MAX_CODE_ATTEMPTS - attempts} 次（${appleDiagnostic(result)}）`
-        : '')
+      const marker = appleDiagnostic(result)
+      const diagnostic = `Apple ${phase}：${inCodeStep ? message : '需要二次验证码'}（${marker}）`
+      return {
+        ...codeStep(codeState, inCodeStep ? `${diagnostic}，还可再试 ${MAX_CODE_ATTEMPTS - attempts} 次` : ''),
+        diagnostic: inCodeStep ? diagnostic : '',
+        challengeDiagnostic: diagnostic,
+      }
     }
 
     return failureStep(codeState, result, phase)

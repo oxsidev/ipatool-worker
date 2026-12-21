@@ -40,6 +40,16 @@ const COPY = {
     message: 'Apple 暂时限制了登录',
     nextStep: '请等待限流解除后再手动重试',
   },
+  forbidden: {
+    title: '登录请求被拒绝',
+    message: '服务返回访问禁止',
+    nextStep: '请检查登录请求详情后重试',
+  },
+  timeout: {
+    title: '登录请求超时',
+    message: '等待 Apple 登录响应超过时限',
+    nextStep: '请稍后手动重试',
+  },
   temporary: {
     title: '登录暂时失败',
     message: 'Apple 登录暂时不可用',
@@ -62,6 +72,9 @@ function isExpired(text) {
 
 export function describeLoginFailure(input = {}) {
   const source = typeof input === 'string' ? { customerMessage: input } : (input || {})
+  if (source.code === 'timeout' || source.sap?.cause === 'timeout') {
+    return { kind: 'timeout', ...COPY.timeout }
+  }
   const text = failureText(source)
   if (source.sap || source.failureType === 'SapSigningError') {
     return { kind: 'unknown', ...COPY.unknown }
@@ -89,12 +102,13 @@ export function appleDiagnostic(input, transport = input) {
   const status = input?.httpStatus ?? transport?.status ?? input?.status
   const marker = ['ParseError', 'EmptyResponse', 'RedirectError', 'SapSigningError', 'MissingCredentials']
     .includes(numericCode) ? numericCode
-    : ['timeout', 'network', 'rate_limit', 'auth'].includes(transport?.code) ? transport.code
+    : ['timeout', 'network', 'rate_limit', 'auth', 'parse', 'upstream'].includes(transport?.code) ? transport.code
     : describeLoginFailure(input ?? transport).kind
   return [
     Number.isInteger(status) && status >= 100 && status <= 599 ? `HTTP ${status}` : 'HTTP —',
     /^-?\d{1,10}$/.test(numericCode) ? `Apple ${numericCode}` : 'Apple —',
-    marker,
-    ...(['商店登录主机', '原生登录主机'].includes(input?.targetHost) ? [input.targetHost] : []),
+    input?.sap?.cause === 'timeout' ? 'timeout' : marker,
+    ...(['商店登录主机', '原生登录主机', 'bag 服务'].includes(input?.targetHost) ? [input.targetHost] : []),
+    ...(transport?.proxy ? ['站点代理'] : []),
   ].join('，')
 }

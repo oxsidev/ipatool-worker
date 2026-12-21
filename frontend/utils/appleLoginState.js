@@ -109,6 +109,7 @@ export function classifyAppleLoginState(result, { hasMfa = false } = {}) {
   if (CREDENTIAL_MESSAGE.test(text)) return LOGIN_STATES.credentialsError
   if (LOCKED_MESSAGE.test(text)) return LOGIN_STATES.locked
   if (REGION_MESSAGE.test(text)) return LOGIN_STATES.regionMismatch
+  if (code === '-8') return LOGIN_STATES.transient
   if (MFA_MESSAGE.test(text)) return LOGIN_STATES.mfaRequired
   if (RATE_MESSAGE.test(text)) return LOGIN_STATES.transient
   if (result.network || result.code === 'network' || result.code === 'timeout') return LOGIN_STATES.transient

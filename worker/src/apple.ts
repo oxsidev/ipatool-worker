@@ -162,8 +162,17 @@ export async function handleAppleProxy(req: Request, env: Env, sessionId?: strin
     if (!bodyBytes) {
       return jsonResponse({ error: 'sap signing requires a body' }, { status: 400 })
     }
+    let signingTimer: ReturnType<typeof setTimeout> | undefined
     try {
-      const signed = await signForSession(env, sessionId, bodyBytes)
+      // Allow the certificate and setup exchanges their existing retry budget,
+      // while bounding the signer even if a response body stalls after headers.
+      const signingDeadline = new Promise<never>((_, reject) => {
+        signingTimer = setTimeout(() => reject(Object.assign(
+          new Error('SAP signing timed out'),
+          { step: 'handshake', causeCode: 'timeout' }
+        )), 65_000)
+      })
+      const signed = await Promise.race([signForSession(env, sessionId, bodyBytes), signingDeadline])
       signature = toBase64(signed)
       signedBody = toArrayBuffer(bodyBytes)
     } catch (err) {
@@ -180,6 +189,8 @@ export async function handleAppleProxy(req: Request, env: Env, sessionId?: strin
         },
         { status: 502 }
       )
+    } finally {
+      clearTimeout(signingTimer)
     }
   }
 
