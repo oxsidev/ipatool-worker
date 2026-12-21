@@ -9,7 +9,8 @@ import {
   setMasterPin,
   lockMasterPin,
   listAppleAccounts,
-  saveAppleAccount,
+  updateAppleAccountSession,
+  requestCredentialPersistence,
   loadAppleAccount,
   deleteAppleAccount,
   ensureInitialized,
@@ -21,7 +22,9 @@ const hasPin = ref(false)
 const loading = ref(false)
 const readError = ref('')
 
-let _stateInitialized = false
+let stateRefresh
+let listRevision = 0
+let watchingTabs = false
 
 export function useAppleAccountManager() {
   // -- computed --
@@ -29,7 +32,12 @@ export function useAppleAccountManager() {
   const isReady = computed(() => hasPin.value && unlocked.value)
 
   // -- actions --
-  async function refreshState() {
+  function refreshState() {
+    stateRefresh ||= readState().finally(() => { stateRefresh = null })
+    return stateRefresh
+  }
+
+  async function readState() {
     loading.value = true
     try {
       // ensureInitialized auto-generates key on first visit,
@@ -37,22 +45,28 @@ export function useAppleAccountManager() {
       await ensureInitialized()
       hasPin.value = await isMasterPinSet()
       unlocked.value = isUnlocked()
-      if (unlocked.value) await refreshAccounts()
+      if (unlocked.value) {
+        await refreshAccounts()
+        if (accounts.value.length) void requestCredentialPersistence()
+      }
     } catch (error) {
       readError.value ||= '无法读取本地凭据密钥，原始记录已保留'
       throw error
     } finally {
       loading.value = false
-      _stateInitialized = true
     }
   }
 
   async function refreshAccounts() {
+    const revision = ++listRevision
     try {
-      accounts.value = await listAppleAccounts()
+      const emails = await listAppleAccounts()
+      if (revision !== listRevision) return
+      accounts.value = emails
       readError.value = ''
     } catch (error) {
-      readError.value = '无法读取本地账号列表，原始记录已保留'
+      if (revision !== listRevision) return
+      readError.value = '无法读取本地账号列表，请重试'
       throw error
     }
   }
@@ -68,6 +82,7 @@ export function useAppleAccountManager() {
   }
 
   function lock() {
+    listRevision++
     lockMasterPin()
     unlocked.value = false
     accounts.value = []
@@ -91,20 +106,20 @@ export function useAppleAccountManager() {
    * without changing the password. Used after a fresh Apple auth to
    * persist updated session tokens so they can be reused later.
    */
-  async function updateAccountCredentials(email, updates) {
-    const existing = await loadAppleAccount(email)
-    if (!existing) throw new Error('账号不存在')
-    await saveAppleAccount({
-      email,
-      password: existing.password,
-      dsPersonId: updates.dsPersonId ?? existing.dsPersonId,
-      passwordToken: updates.passwordToken ?? existing.passwordToken,
-      region: updates.region ?? existing.region,
-    })
+  async function updateAccountCredentials(email, updates, { account, signal } = {}) {
+    const existing = account ?? await loadAppleAccount(email)
+    if (!existing || existing.email !== email) throw new Error('账号不存在')
+    return updateAppleAccountSession(existing, updates, { signal })
   }
 
-  // auto-init first use
-  if (!_stateInitialized) void refreshState().catch(() => {})
+  if (!watchingTabs && typeof window !== 'undefined') {
+    watchingTabs = true
+    const refresh = () => { void refreshState().catch(() => {}) }
+    window.addEventListener('focus', refresh)
+    window.addEventListener('pageshow', event => { if (event.persisted) refresh() })
+  }
+
+  if (!hasPin.value && !readError.value) void refreshState().catch(() => {})
 
   return {
     accounts,

@@ -484,7 +484,9 @@ function runImport() {
       status.value = '本地账号列表已更新，请确认覆盖提示后再次导入'
       return
     }
-    const results = await importAccounts(preview.value, saveAppleAccount)
+    const results = await importAccounts(preview.value, account => saveAppleAccount(account, {
+      createOnly: !currentEmails.has(account.email),
+    }))
     restoreResults.value = [...restoreResults.value, ...results]
     preview.value = []
     mode.value = ''

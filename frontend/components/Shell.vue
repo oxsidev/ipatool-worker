@@ -15,6 +15,8 @@
       :default-email="defaultEmail"
       :default-feedback="defaultFeedback"
       :selection-feedback="selectionFeedback"
+      :read-error="accountManager.readError.value"
+      :loading="accountManager.loading.value"
       :busy="busy"
       @add-account="selectTab('settings')"
       @select="selectAccount"
