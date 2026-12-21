@@ -38,20 +38,15 @@
     <!-- 版本列表 -->
     <template v-else>
       <div class="vs-list">
-        <label
+        <button
           v-for="ver in versions"
           :key="ver.id"
+          type="button"
           class="vs-item"
           :class="{ active: selectedId === ver.id }"
+          :aria-pressed="selectedId === ver.id"
           @click="selectVersion(ver.id)"
         >
-          <span class="vs-radio-circle">
-            <span
-              v-if="selectedId === ver.id"
-              class="vs-radio-dot"
-            />
-          </span>
-
           <div class="vs-item-body">
             <div class="vs-item-top">
               <span class="vs-version">v{{ ver.version }}</span>
@@ -69,7 +64,13 @@
               <span v-if="ver.size">{{ ver.size }}</span>
             </div>
           </div>
-        </label>
+          <span class="vs-radio-circle">
+            <span
+              v-if="selectedId === ver.id"
+              class="vs-radio-dot"
+            />
+          </span>
+        </button>
       </div>
 
       <!-- 手动输入版本 ID -->
@@ -362,7 +363,8 @@ watch(manualId, (v) => {
 
 .vs-item {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
+  text-align: start;
   gap: var(--space-3, 12px);
   /* 触控目标 ≥ 44px */
   min-height: var(--size-control-md, 44px);

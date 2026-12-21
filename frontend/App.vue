@@ -29,7 +29,7 @@
     />
 
     <template v-else>
-      <div class="app-view mx-auto w-full max-w-[960px] overflow-hidden">
+      <div class="app-view w-full overflow-hidden">
         <Shell
           :logging-out="loggingOut"
           @logout="handleLogout"

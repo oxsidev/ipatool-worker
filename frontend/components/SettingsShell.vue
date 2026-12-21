@@ -1,13 +1,13 @@
 <template>
   <div class="settings-page">
-    <div class="settings-page__fixed px-5">
+    <div class="settings-page__fixed">
       <h1 class="page-title">
         设置
       </h1>
     </div>
 
     <div class="settings-page__scroll">
-      <div class="settings-page__scroll-inner px-5">
+      <div class="settings-page__scroll-inner">
         <p class="section-label">
           账户
         </p>
@@ -39,10 +39,12 @@
               <div>
                 <div class="sr-label">
                   AES-256-GCM
+                  <InfoHint
+                    align="start"
+                    label="凭据存储说明"
+                    :lines="['Apple 账号凭据加密后保存在当前浏览器，密钥自动管理']"
+                  />
                 </div>
-                <p class="sr-copy">
-                  Apple 账号凭据以 AES-256-GCM 加密存储在本地浏览器中，密钥自动管理，无需手动操作
-                </p>
                 <p
                   class="sr-status"
                   :class="encryptionReady ? 'sr-status--success' : 'sr-status--warning'"
@@ -53,7 +55,13 @@
                   />
                   {{ encryptionError || (encryptionReady ? '加密已就绪' : '初始化中…') }}
                 </p>
-                <MobileButton v-if="encryptionError" size="small" @click="refreshState">重试</MobileButton>
+                <MobileButton
+                  v-if="encryptionError"
+                  size="small"
+                  @click="refreshState"
+                >
+                  重试
+                </MobileButton>
               </div>
             </div>
           </div>
@@ -604,9 +612,9 @@ onMounted(async () => {
 
 <style scoped>
 .page-title {
-  margin: 0 0 var(--space-4);
+  margin: 0;
   color: var(--color-text);
-  font-size: var(--font-size-title);
+  font-size: clamp(24px, 3vw, 36px);
   font-weight: 700;
   line-height: 1.3;
 }
@@ -622,7 +630,7 @@ onMounted(async () => {
 
 .settings-page__fixed {
   flex-shrink: 0;
-  padding-top: max(var(--space-5), env(safe-area-inset-top));
+  padding: clamp(14px, 3vh, 32px) var(--workspace-gutter);
   background: var(--color-bg);
 }
 
@@ -633,7 +641,7 @@ onMounted(async () => {
 }
 
 .settings-page__scroll-inner {
-  padding-bottom: 24px;
+  padding: 0 var(--workspace-gutter) 24px;
 }
 
 .section-label {
@@ -654,7 +662,7 @@ onMounted(async () => {
   margin-bottom: 20px;
   border: 1px solid var(--color-border);
   border-radius: var(--radius-xl);
-  background: var(--color-surface-muted);
+  background: var(--color-surface);
 }
 
 .settings-card--about {
@@ -788,13 +796,6 @@ onMounted(async () => {
 
 .sr-label--danger {
   color: var(--color-danger);
-}
-
-.sr-copy {
-  margin: var(--space-1) 0 0;
-  color: var(--color-text-muted);
-  font-size: var(--font-size-caption);
-  line-height: 1.45;
 }
 
 .sr-status {

@@ -1,8 +1,10 @@
 <template>
   <div class="page">
     <!-- Fixed header -->
-    <div class="archive-page__fixed px-5">
-      <h1 class="archive-page__title">归档</h1>
+    <div class="archive-page__fixed">
+      <h1 class="archive-page__title">
+        归档
+      </h1>
     </div>
 
     <!-- Scrollable content -->
@@ -31,17 +33,44 @@
         </div>
       </div>
 
-      <form class="retention" @submit.prevent="savePolicy">
-        <label for="ipa-days">新归档保留天数</label>
-        <input id="ipa-days" v-model="policyInput" type="number" min="1" max="3650"
-          placeholder="长期保留" :disabled="busy || loading">
-        <button class="btn" :disabled="busy || loading">保存策略</button>
-        <details>
-          <summary>ⓘ 保留规则</summary>
-          留空即长期保留。策略适用于之后归档的 IPA。单项启用到期时，从确认当天重新计时
-        </details>
+      <form
+        class="retention"
+        @submit.prevent="savePolicy"
+      >
+        <div class="retention-label">
+          <label for="ipa-days">新归档保留天数</label>
+          <InfoHint
+            align="start"
+            label="保留规则"
+            :lines="[
+              '留空即长期保留',
+              '策略适用于之后归档的 IPA',
+              '单项启用到期时，从确认当天重新计时',
+            ]"
+          />
+        </div>
+        <input
+          id="ipa-days"
+          v-model="policyInput"
+          type="number"
+          min="1"
+          max="3650"
+          placeholder="长期保留"
+          :disabled="busy || loading"
+        >
+        <button
+          class="btn"
+          :disabled="busy || loading"
+        >
+          {{ busy ? '保存中…' : '保存策略' }}
+        </button>
       </form>
-      <p v-if="feedback" role="status">{{ feedback }}</p>
+      <p
+        v-if="feedback"
+        role="status"
+      >
+        {{ feedback }}
+      </p>
 
       <!-- Batch actions toolbar -->
       <div
@@ -79,9 +108,18 @@
       >
         加载中…
       </div>
-      <div v-else-if="loadError" class="empty" role="alert">
+      <div
+        v-else-if="loadError"
+        class="empty"
+        role="alert"
+      >
         <p>{{ loadError }}</p>
-        <MobileButton size="small" @click="load">重试</MobileButton>
+        <MobileButton
+          size="small"
+          @click="load"
+        >
+          重试
+        </MobileButton>
       </div>
       <div
         v-else-if="!assets.length"
@@ -120,13 +158,19 @@
             >
           </label>
           <div class="actions">
-            <a class="btn" :href="`/r2/export/${a.assetId}`" @click="feedback = '正在请求导出'">导出 IPA</a>
+            <a
+              class="btn"
+              :href="`/r2/export/${a.assetId}`"
+              @click="feedback = '正在请求导出'"
+            >导出 IPA</a>
             <button
               v-if="a.keep === false || days !== null"
               class="btn"
               :disabled="busy"
               @click="changeKeep(a)"
-            >{{ a.keep === false ? '长期保留' : '启用到期' }}</button>
+            >
+              {{ a.keep === false ? '长期保留' : '启用到期' }}
+            </button>
             <a
               v-if="a.linkSegment !== null"
               class="btn install"
@@ -150,6 +194,7 @@
 
 <script setup>
 import { computed, onActivated, ref } from 'vue'
+import InfoHint from './InfoHint.vue'
 import MobileButton from './MobileButton.vue'
 import { Confirm } from './MobileConfirm.vue'
 import { Toast } from './MobileToast.vue'
@@ -371,10 +416,16 @@ onActivated(load)
   gap: 8px;
   flex-wrap: wrap;
   align-items: center;
-  margin-bottom: 12px;
+  padding: 10px 16px;
+  border: 1px solid var(--color-border);
+  border-radius: 16px;
+  background: var(--color-surface);
 }
+.retention-label { display: flex; align-items: center; gap: 4px; }
 .retention input {
   width: 7em;
+  min-height: 44px;
+  font-size: 16px;
   color: inherit;
   background: transparent;
   border: 1px solid currentColor;
@@ -394,13 +445,13 @@ onActivated(load)
 /* ── Fixed header ── */
 .archive-page__fixed {
   flex-shrink: 0;
-  padding-top: max(var(--space-5), env(safe-area-inset-top));
+  padding: clamp(14px, 3vh, 32px) var(--workspace-gutter);
   background: var(--color-bg);
 }
 .archive-page__title {
-  margin: 0 0 var(--space-4);
+  margin: 0;
   color: var(--color-text);
-  font-size: var(--font-size-title);
+  font-size: clamp(24px, 3vw, 36px);
   font-weight: 700;
   line-height: 1.2;
 }
@@ -413,7 +464,7 @@ onActivated(load)
   overflow-x: hidden;
   overscroll-behavior-y: contain;
   -webkit-overflow-scrolling: touch;
-  padding: 0 16px 24px;
+  padding: 0 var(--workspace-gutter) 24px;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -422,7 +473,7 @@ onActivated(load)
 /* ── Capacity bar ── */
 .capacity-bar {
   background: var(--color-surface, #fff);
-  border-radius: 10px;
+  border-radius: 16px;
   padding: 14px 16px;
 }
 .capacity-header {
@@ -463,7 +514,7 @@ onActivated(load)
   gap: 8px 12px;
   padding: 10px 16px;
   background: var(--color-surface, #fff);
-  border-radius: 10px;
+  border-radius: 16px;
 }
 .select-all {
   display: flex;
@@ -503,10 +554,10 @@ onActivated(load)
   display: flex;
   align-items: center;
   background: var(--color-surface, #fff);
-  border-radius: 10px;
+  border-radius: 16px;
   padding: 14px 16px;
   gap: 12px;
-  border: 2px solid transparent;
+  border: 1px solid var(--color-border);
   transition: border-color 0.15s;
   overflow-wrap: anywhere;
 }
@@ -570,6 +621,5 @@ onActivated(load)
   .item { flex-wrap: wrap; }
   .info { flex-basis: calc(100% - 34px); }
   .actions { margin-inline-start: auto; }
-  .actions .btn { min-height: 36px; display: inline-flex; align-items: center; }
 }
 </style>

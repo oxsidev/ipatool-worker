@@ -174,8 +174,8 @@ function setAccentColor(color) {
   display: flex;
   align-items: center;
   gap: 12px;
-  min-height: calc(56px + env(safe-area-inset-top, 0px));
-  padding: env(safe-area-inset-top, 0px) var(--space-5) 0;
+  min-height: 56px;
+  padding-inline: var(--workspace-gutter);
   background: var(--color-bg-white);
   border-bottom: 1px solid var(--color-border-light);
   flex-shrink: 0;
@@ -227,7 +227,7 @@ function setAccentColor(color) {
 }
 
 .ap-section {
-  padding: var(--space-5) var(--space-5) 0;
+  padding: var(--space-5) var(--workspace-gutter) 0;
 }
 
 .ap-section__title {

@@ -2,8 +2,8 @@
   <div
     ref="root"
     class="acct-sel"
+    :class="{ 'account-select-bar': accounts.length > 0 }"
     @keydown.esc.stop="open = false"
-    :class="{ 'account-select-bar--fused-bottom': accounts.length > 0 }"
   >
     <div
       v-if="accounts.length === 0"
@@ -214,10 +214,8 @@ onUnmounted(() => document.removeEventListener('click', onDocumentClick))
   width: 100%;
 }
 
-.account-select-bar--fused-bottom {
-  border-top: none;
-  margin-top: -1px;
-  border-radius: 0 0 var(--radius-card) var(--radius-card);
+.account-select-bar {
+  border-radius: var(--radius-card);
   padding: 10px 12px;
   background: var(--color-bg-surface, var(--color-surface));
   border: 1px solid var(--color-border);
