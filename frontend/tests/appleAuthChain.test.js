@@ -163,7 +163,7 @@ test('a redirect with no Location is a readable failure, not a replay loop', asy
   noDocument(t)
   let authAttempts = 0
   stubFetch(t, (payload) => {
-    if (payload.method === 'GET') return proxyReply(BAG)
+    if (payload.method === 'GET') return proxyReply(buildPlist({ authenticateAccount: 'https://auth.itunes.apple.com/auth/v1/native' }))
     authAttempts += 1
     return proxyReply('', { status: 301, headers: {} })
   })
@@ -175,7 +175,7 @@ test('a redirect with no Location is a readable failure, not a replay loop', asy
   assert.equal(result.failureType, 'RedirectError')
   // It used to loop four times against the same URL before guessing.
   assert.equal(authAttempts, 1)
-  assert.doesNotMatch(result.customerMessage, /RedirectError/)
+  assert.match(result.customerMessage, /缺少 Location.*HTTP 301/)
   assert.doesNotMatch(result.customerMessage, /。$/)
 })
 
@@ -186,10 +186,10 @@ test('a redirect to an approved Apple host is followed once with the new URL', a
     if (calls.length === 2) {
       return proxyReply('', {
         status: 302,
-        headers: { location: 'https://p71-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/' },
+        headers: { 'X-Apple-Store-Front': '143444-2,29', location: 'https://p71-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/' },
       })
     }
-    return proxyReply(AUTH_OK)
+    return proxyReply(buildPlist({ dsPersonId: '123', passwordToken: 'mock-token' }))
   })
 
   const store = new Store()
@@ -200,6 +200,12 @@ test('a redirect to an approved Apple host is followed once with the new URL', a
   assert.match(calls[2].url, /^https:\/\/p71-buy\.itunes\.apple\.com\/WebObjects\/MZFinance\.woa\/wa\/authenticate\/\?guid=/)
   // A pod redirect also tells us which store pod to use later.
   assert.equal(store.pod, '71')
+  assert.equal(result.region, 'GB')
+  assert.equal(calls[2].body, calls[1].body)
+  assert.equal(calls[2].sapSignature, true)
+  await store.ensureLicense('123', '1', result)
+  assert.match(calls[3].url, /^https:\/\/p71-buy\.itunes\.apple\.com\//)
+  assert.equal(calls[3].headers['X-Apple-Store-Front'], '143444-2,29')
 })
 
 test('a redirect away from Apple is refused instead of being followed', async (t) => {
@@ -383,4 +389,50 @@ test('plist dicts pair each key with the very next element', () => {
 test('building a plist round-trips through the parser', () => {
   const xml = buildPlist({ appleId: 'a@b.c', attempt: '4', password: 'p&w<x>' })
   assert.deepEqual(parsePlist(xml), { appleId: 'a@b.c', attempt: '4', password: 'p&w<x>' })
+})
+
+test('a rejected top-level bag URL does not mask an approved nested URL', async (t) => {
+  noDocument(t)
+  const calls = stubFetch(t, (payload) => payload.method === 'GET'
+    ? proxyReply(buildPlist({
+      authenticateAccount: 'https://auth.itunes.apple.com.example.test/',
+      urlBag: { authenticateAccount: 'https://p71-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate' },
+    }))
+    : proxyReply(AUTH_OK))
+  const result = await new Store().authenticate('user@example.com', 'mock-password', '')
+  assert.equal(result._state, 'success')
+  assert.equal(new URL(calls[1].url).hostname, 'p71-buy.itunes.apple.com')
+})
+
+test('legacy HTTP 301 without Location falls back once and reports both failures', async (t) => {
+  noDocument(t)
+  const calls = stubFetch(t, (payload) => payload.method === 'GET'
+    ? proxyReply(BAG)
+    : proxyReply('', { status: 301 }))
+  const result = await new Store().authenticate('user@example.com', 'mock-password', '')
+  assert.equal(calls.length, 3)
+  assert.equal(new URL(calls[2].url).hostname, 'auth.itunes.apple.com')
+  assert.equal(calls[2].body, calls[1].body)
+  assert.equal(result.failureType, 'RedirectError')
+  assert.match(result.customerMessage, /旧版登录端点返回 HTTP 301，缺少 Location.*重定向缺少 Location（HTTP 301）/)
+})
+
+test('redirect loops are stopped before submitting to the same URL again', async (t) => {
+  noDocument(t)
+  const calls = stubFetch(t, (payload) => {
+    if (payload.method === 'GET') return proxyReply(BAG)
+    return proxyReply('', { status: 302, headers: { location: calls.length === 2 ? '?hop=1' : calls[1].url }, finalUrl: payload.url })
+  })
+  const result = await new Store().authenticate('user@example.com', 'mock-password', '')
+  assert.equal(calls.length, 3)
+  assert.match(result.customerMessage, /重定向出现循环.*HTTP 302/)
+})
+
+test('failed native fallback reports missing bag and auth fields', async (t) => {
+  noDocument(t)
+  stubFetch(t, (payload) => payload.method === 'GET'
+    ? proxyReply(buildPlist({}))
+    : proxyReply('', { status: 204 }))
+  const result = await new Store().authenticate('user@example.com', 'mock-password', '')
+  assert.match(result.customerMessage, /缺少 authenticateAccount.*缺少 dsPersonId、passwordToken（HTTP 204）/)
 })
