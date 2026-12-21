@@ -132,33 +132,42 @@
               type="email"
               label="Apple ID"
               placeholder="example@icloud.com"
+              :disabled="addForm.verifying || codeStep"
             />
             <MobileInput
               v-model="addForm.password"
               type="password"
               label="密码（App 专用密码）"
               placeholder="xxxx-xxxx-xxxx-xxxx"
-            />
-            <MobileInput
-              v-model="addForm.mfa"
-              type="text"
-              label="二次验证码（如已开启双重认证）"
-              placeholder="如未开启可不填；需要时填写 6 位数字"
-              inputmode="numeric"
-              maxlength="6"
+              :disabled="addForm.verifying || codeStep"
             >
               <template #label-info>
                 <InfoHint
-                  label="二次验证说明"
+                  label="两步登录说明"
                   :lines="[
-                    '提交后 Apple 会把验证码推送到该账号的受信任设备',
-                    '收到后填入上方输入框，再点一次「验证并添加」',
-                    '提交时填写的账号与密码会保留，网络恢复后可重试',
+                    '第 1 步只提交 Apple ID 和密码',
+                    '需要二次验证时，Apple 会把验证码推送到该账号的受信任设备，界面会切到第 2 步',
+                    '密码和验证码只留在内存里，不写入草稿或本地存储',
                   ]"
                 />
               </template>
             </MobileInput>
-            <div class="add-account-form__actions">
+
+            <!-- 第 2 步：只输入验证码，不要求重新输入密码 -->
+            <AppleCodeStep
+              v-if="codeStep"
+              :email="loginState.email"
+              :error="addForm.error"
+              :busy="addForm.verifying"
+              :remaining="codeAttemptsLeft"
+              @submit="onCodeSubmit"
+              @cancel="onCancelCode"
+            />
+
+            <div
+              v-else
+              class="add-account-form__actions"
+            >
               <MobileButton
                 type="primary"
                 size="small"
@@ -166,20 +175,28 @@
                 :loading="addForm.verifying"
                 @click="onAddAccount"
               >
-                {{ addForm.verifying ? '验证中…' : '验证并添加' }}
+                {{ addForm.verifying ? '登录中…' : '下一步' }}
               </MobileButton>
               <MobileButton
                 v-if="!retry"
                 type="default"
                 size="small"
-                @click="addForm.verifying ? cancelLogin() : resetAddForm()"
+                @click="resetAddForm"
               >
                 取消
               </MobileButton>
             </div>
-            <AppleLoginRetry :retry="retry" @cancel="cancelLogin" />
+
+            <AppleLoginRetry :retry="retry" @cancel="resetAddForm" />
+            <p
+              v-if="addForm.success"
+              class="add-account-form__success"
+              role="status"
+            >
+              {{ addForm.success }}
+            </p>
             <RetryNote
-              v-if="addForm.error"
+              v-if="addForm.error && !codeStep"
               :message="addForm.error"
               :tone="addForm.retryable ? 'warning' : 'error'"
               :retryable="addForm.retryable"
@@ -284,6 +301,7 @@
 
 <script setup>
 import AppleLoginRetry from './AppleLoginRetry.vue'
+import AppleCodeStep from './AppleCodeStep.vue'
 import { useAppleLoginRetry } from '../composables/useAppleLoginRetry.js'
 /* global __APP_VERSION__ */
 import { computed, onMounted, reactive, ref, watch } from 'vue'
@@ -306,9 +324,16 @@ import {
   isUnlocked,
 } from '../utils/credentials.js'
 import { Store } from '../utils/appleApi.js'
+import {
+  LOGIN_STEPS,
+  MAX_CODE_ATTEMPTS,
+  cancelLogin as cancelLoginState,
+  initialLoginState,
+  restartLogin,
+  submitLogin,
+} from '../utils/appleLoginFlow.js'
 import { Confirm } from './MobileConfirm.vue'
 import { Toast } from './MobileToast.vue'
-import { describeLoginFailure, loginFailureText } from '../utils/loginFailureDetail.js'
 import { identifyStoreRegion, formatRegionLabel } from '../utils/regionIdentity.js'
 import {
   forgetDefaultAccount,
@@ -321,7 +346,7 @@ defineProps({ loggingOut: Boolean })
 const emit = defineEmits(['logout', 'navigate-to-appearance'])
 const appStore = useAppStore()
 const { darkModeLabel } = useDark()
-const { retry, start: startLogin, cancel: cancelLogin } = useAppleLoginRetry()
+const { retry, start: startLogin } = useAppleLoginRetry()
 const accountManager = useAppleAccountManager()
 const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'dev'
 
@@ -342,13 +367,18 @@ const deletingEmail = ref('')
 const addForm = reactive({
   email: savedDraft.email,
   password: '',
-  mfa: '',
   needsMfa: false,
   verifying: false,
   error: '',
   retryable: false,
-  offline: false
+  offline: false,
+  success: ''
 })
+// 两步登录的状态机：第一步账号密码，第二步只填验证码。密码与验证码只在这两个
+// 对象里，不写草稿、不进 localStorage。
+const loginState = ref(initialLoginState())
+const codeStep = computed(() => loginState.value.step === LOGIN_STEPS.code && loginState.value.challengeActive)
+const codeAttemptsLeft = computed(() => Math.max(0, MAX_CODE_ATTEMPTS - loginState.value.codeAttempts))
 
 watch(() => addForm.email, () => {
   writeDraft(ADD_DRAFT, pick(addForm, ['email']))
@@ -433,16 +463,29 @@ function resetAddForm() {
   showAddForm.value = false
   addForm.email = ''
   addForm.password = ''
-  addForm.mfa = ''
   addForm.needsMfa = false
   addForm.verifying = false
   addForm.error = ''
   addForm.retryable = false
   addForm.offline = false
+  addForm.success = ''
+  loginState.value = initialLoginState()
   clearDraft(ADD_DRAFT)
 }
 
-async function onAddAccount() {
+/** 取消第二步：丢掉半成品登录，不保存任何账号或 token，回到第一步 */
+function onCancelCode() {
+  loginState.value = cancelLoginState(loginState.value)
+  addForm.error = loginState.value.error
+  addForm.retryable = false
+  addForm.success = ''
+}
+
+function onCodeSubmit(code) {
+  onAddAccount(code)
+}
+
+async function onAddAccount(code = '') {
   if (addForm.verifying) return
   if (offline.value) {
     addForm.error = OFFLINE_ERROR
@@ -451,48 +494,41 @@ async function onAddAccount() {
     return
   }
   const login = startLogin()
+  const state = loginState.value
   addForm.error = ''
   addForm.offline = false
   addForm.retryable = false
+  addForm.success = ''
   addForm.verifying = true
-  try {
-    const store = new Store()
-    const result = await store.authenticate(addForm.email, addForm.password, addForm.mfa || '', {
-      signal: login.signal,
-    })
+  loginState.value = { ...state, email: state.email || addForm.email, submitting: true }
 
-    login.signal.throwIfAborted()
-    if (result._state !== 'success') {
-      // `-5000` is a credentials answer, not a code prompt. Only Apple's
-      // needsMfa flag (or the classified mfa kind) opens the code field.
-      const detail = describeLoginFailure(result)
-      const detailText = loginFailureText(result)
-      if (result.needsMfa || detail.kind === 'mfa') {
-        addForm.needsMfa = true
-        addForm.error = addForm.mfa && addForm.mfa.trim() !== ''
-          ? '需要验证码：验证码不正确，请核对受信任设备上的新验证码后重新提交'
-          : '需要验证码：此账号需要二次验证码，Apple 已将验证码推送至您的受信任设备，请输入后点击“验证并添加”'
-        // 验证码错误可以改用新码重试
-        addForm.retryable = true
-      } else if (detail.kind === 'unknown') {
-        addForm.error = (result.customerMessage || 'Apple 登录失败，请核对账号信息后重试')
-          .replace(/[。.!！]+$/, '')
-        // 上游/网络的临时失败值得再试一次，账号密码错误不值得
-        addForm.retryable = ['temporary', 'network'].includes(result.loginFailure)
-      } else {
-        addForm.error = detailText
-        addForm.retryable = false
-      }
+  try {
+    const next = await submitLogin(loginState.value, {
+      store: new Store(),
+      password: addForm.password,
+      code,
+      signal: login.signal,
+      onRetry: login.onRetry,
+    })
+    loginState.value = next
+
+    if (next.step !== LOGIN_STEPS.done) {
+      // 需要验证码是正常的一步，不是登录失败：界面切到第 2 步。
+      addForm.needsMfa = next.state === 'mfa_required'
+      addForm.error = next.error
+      addForm.retryable = Boolean(next.retryable)
+      if (next.step === LOGIN_STEPS.failed) addForm.password = ''
       return
     }
 
+    const result = next.auth
     const identified = identifyStoreRegion({
       accountInfo: result.accountInfo,
       headerRegion: result.region,
     })
     try {
       await saveAppleAccount({
-        email: addForm.email,
+        email: next.email,
         password: addForm.password,
         dsPersonId: result.dsPersonId,
         passwordToken: result.passwordToken,
@@ -501,24 +537,29 @@ async function onAddAccount() {
     } catch {
       // Apple accepted the login but the browser refused to store it; saying
       // "added" here would promise an account that will not be there later.
+      loginState.value = restartLogin(next)
       addForm.error = '账号验证成功，但浏览器无法保存（存储空间不足或被禁用），请清理空间后重试'
       addForm.retryable = false
       return
     }
 
     resetAddForm()
+    addForm.success = '账号已添加'
     await refreshRestoredAccounts()
     Toast.success('Apple 账号已添加')
   } catch (e) {
     if (login.signal.aborted) {
       addForm.error = '已取消 Apple 登录'
+      loginState.value = restartLogin(loginState.value)
     } else if (e.offline || e.code === 'network') {
       addForm.error = OFFLINE_ERROR
       addForm.offline = true
       addForm.retryable = true
+      loginState.value = restartLogin(loginState.value)
     } else {
       addForm.error = (e.message || '验证失败').replace(/[。.!！]+$/, '')
       addForm.retryable = Boolean(e.network)
+      loginState.value = restartLogin(loginState.value)
     }
   } finally {
     addForm.verifying = false
@@ -807,6 +848,13 @@ onMounted(async () => {
   display: flex;
   align-items: center;
   gap: var(--space-2);
+}
+
+.add-account-form__success {
+  margin: 0;
+  color: var(--color-success);
+  font-size: var(--font-size-caption);
+  font-weight: 600;
 }
 
 .dark .settings-page__fixed {

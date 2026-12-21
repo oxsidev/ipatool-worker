@@ -1,19 +1,20 @@
+import { LOGIN_STATES, classifyAppleLoginState } from './appleLoginState.js'
+
 export const MAX_LOGIN_RETRIES = 3
 export const MAX_LOGIN_WAIT_MS = 10_000
-
-/** Apple's explicit verification-code failure types. */
-const MFA_FAILURE_TYPES = /(?:^|\s)(-1006|-1007|mfaRequired|verificationRequired)(?:\s|$)/
 
 export function classifyAppleLoginFailure({ failureType, customerMessage, status, network, sap, proxy, needsMfa }) {
   const hint = `${failureType || ''} ${customerMessage || ''}`
   if (sap || failureType === 'SapSigningError') return 'unknown'
-  if (/locked|disabled|锁定|停用/i.test(hint)) return 'locked'
+  // The structured state machine is the single place that decides what a
+  // verification challenge looks like (-1006/-1007, verificationRequired, the
+  // numberless MZFinance.BadLogin prompt). A challenge is never replayed: only
+  // another code from the user can resolve it.
+  const structured = classifyAppleLoginState({ failureType, customerMessage, status, network, sap, proxy })
+  if (needsMfa || structured === LOGIN_STATES.mfaRequired) return 'mfa'
+  if (structured === LOGIN_STATES.locked) return 'locked'
+  if (structured === LOGIN_STATES.credentialsError) return 'credentials'
   if (/incorrect password|invalid (?:credentials|password)|account information|密码错误|密码不正确/i.test(hint)) return 'credentials'
-  // -5000 is Apple's "check the account information you entered and try
-  // again": a credentials answer, not a verification-code prompt. A real 2FA
-  // challenge arrives as -1006/-1007 or an explicit needsMfa flag.
-  if (needsMfa || MFA_FAILURE_TYPES.test(hint)) return 'mfa'
-  if (/验证码|双重认证|verification|two.factor|two.step|2fa/i.test(hint)) return 'mfa'
   // Apple sends failureType as a number in the plist; a bare -5000 with no
   // message at all is still a credentials answer.
   if (String(failureType) === '-5000') return 'credentials'

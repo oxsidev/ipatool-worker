@@ -220,6 +220,16 @@
                 </div>
                 <ProgressBar :value="progressPercent" />
                 <AppleLoginRetry :retry="retry" @cancel="cancelLogin" />
+                <!-- 下载中途需要验证码：在同一张下载面板里完成第二步，然后继续原下载 -->
+                <AppleCodeStep
+                  v-if="authStep"
+                  :email="selectedAccount"
+                  :error="authError"
+                  :busy="false"
+                  :remaining="authAttemptsLeft"
+                  @submit="onCodeSubmit"
+                  @cancel="onCancelCode"
+                />
                 <pre
                   v-if="logs"
                   class="progress-log"
@@ -325,6 +335,7 @@
 
 <script setup>
 import AppleLoginRetry from './AppleLoginRetry.vue'
+import AppleCodeStep from './AppleCodeStep.vue'
 import { useAppleLoginRetry } from '../composables/useAppleLoginRetry.js'
 import { ref, computed, reactive, onMounted, watch } from 'vue'
 import AccountSelector from './AccountSelector.vue'
@@ -336,6 +347,7 @@ import MobileButton from './MobileButton.vue'
 import ProgressBar from './ProgressBar.vue'
 import { useAppleAccountManager } from '../composables/useAppleAccountManager.js'
 import { runPipeline } from '../utils/ipaPipeline.js'
+import { MAX_CODE_ATTEMPTS, isCompleteCode } from '../utils/appleLoginFlow.js'
 import { Store, lookupApp, searchApps } from '../utils/appleApi.js'
 import { Search } from './icons.js'
 import RetryNote from './RetryNote.vue'
@@ -410,6 +422,66 @@ const favorites = ref(readFavorites(window.localStorage))
 const favoriteFeedback = ref('')
 const checkingFavorite = ref(false)
 const favoriteVersionId = ref('')
+
+// 下载/购买中途需要验证码时，这里就是第二步：pipeline 暂停，等这一格填完再继续。
+const authStep = ref('')
+const authError = ref('')
+const authAttempts = ref(0)
+const authAttemptsLeft = computed(() => Math.max(0, MAX_CODE_ATTEMPTS - authAttempts.value))
+/** 正在等待验证码的 pipeline 调用；只有一处，重入即忽略 */
+let authWaiter = null
+
+function resetAuthStep() {
+  authStep.value = ''
+  authError.value = ''
+  authAttempts.value = 0
+  authWaiter = null
+}
+
+/**
+ * pipeline 通过 onAuthRequired 停在这里。resolve 出去的验证码只用于这一次
+ * 登录/购买重放，不进草稿、不进日志。
+ */
+function requestAuthCode({ reason }) {
+  if (authWaiter) return Promise.reject(new Error('已经在等待验证码'))
+  authStep.value = reason === 'recover' ? 'recover' : 'login'
+  authError.value = ''
+  return new Promise((resolve, reject) => {
+    authWaiter = { resolve, reject }
+  })
+}
+
+function settleAuthCode(value) {
+  const waiter = authWaiter
+  authWaiter = null
+  authStep.value = ''
+  if (waiter) waiter.resolve(value)
+}
+
+function onCodeSubmit(code) {
+  if (!isCompleteCode(code)) {
+    authError.value = '请输入受信任设备上收到的 6 位验证码'
+    return
+  }
+  authError.value = ''
+  settleAuthCode(code)
+}
+
+/** 取消第二步：结束这次下载，不保存半成品 token，也不在后台继续购买 */
+function onCancelCode() {
+  const waiter = authWaiter
+  authWaiter = null
+  authStep.value = ''
+  authError.value = ''
+  downloadError.value = '已取消验证码验证，本次下载已停止'
+  downloadErrorStage.value = ''
+  cancelLogin()
+  if (waiter) {
+    const error = new Error('已取消验证码验证')
+    error.cancelled = true
+    waiter.reject(error)
+  }
+}
 
 function hasFavorite(app, versionId = '') {
   return favorites.value.some(item => sameFavorite(item, { trackId: app.trackId, versionId }))
@@ -622,6 +694,7 @@ watch(online, (isOnline, wasOnline) => {
 })
 
 function selectApp(app, versionId = '') {
+  resetAuthStep()
   favoriteFeedback.value = ''
   favoriteVersionId.value = versionId
   selectedVersionId.value = versionId
@@ -668,6 +741,7 @@ function getPriceLabel(app) {
 
 function retryDownload() {
   if (downloading.value) return
+  resetAuthStep()
   downloadError.value = ''
   downloadErrorStage.value = ''
   startDownload()
@@ -796,8 +870,9 @@ async function startDownload() {
     const result = await runPipeline({
       email: creds.email,
       applePassword: creds.password,
-      mfa: '',
       login,
+      // 首登或 2034/2042 重登需要验证码时，pipeline 停在这里，面板就地进入第 2 步
+      onAuthRequired: requestAuthCode,
       appIdentifier: appId,
       appVerId,
       savedAuth: creds.dsPersonId && creds.passwordToken ? {
@@ -836,6 +911,17 @@ async function startDownload() {
     historyVersion = result.version || ''
     rememberOutcome('purchased')
   } catch (e) {
+    if (e.cancelled || e.needsMfa) {
+      // 验证码这一步是未完成，不是登录失败：留在下载面板，给出下一步
+      showProgress.value = true
+      progressStage.value = '等待验证码'
+      downloadErrorStage.value = ''
+      downloadError.value = e.cancelled
+        ? '已取消验证码验证，本次下载已停止，可以重新下载'
+        : (e.message || '需要验证码才能继续下载')
+      historyResult = 'cancelled'
+      throw e
+    }
     const status = e.appleResult ? classifyPurchaseStatus(e.appleResult) : null
     // In the download chain 2034 is a dead session, even though a bare 2034
     // answers "已购买" on the read-only purchase check.
@@ -888,6 +974,14 @@ async function startDownload() {
   } finally {
     recordDownload(historyResult, historyVersion)
     downloading.value = false
+    if (authWaiter) {
+      // The download ended while the code step was open: stop waiting instead
+      // of leaving a promise (and its credentials) hanging.
+      const waiter = authWaiter
+      authWaiter = null
+      authStep.value = ''
+      waiter.reject(new Error('下载已结束'))
+    }
   }
 }
 </script>

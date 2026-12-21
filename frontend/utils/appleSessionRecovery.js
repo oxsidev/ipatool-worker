@@ -1,6 +1,13 @@
-function isAuthorizationFailure(result) {
-  return result?._state !== 'success' &&
-    (result?.failureType === '2042' || result?.failureType === 2042)
+/**
+ * A dead session, exactly. 2034 and 2042 are the same class in the Rust
+ * implementation (`is_session_auth_failure`); nothing is ever inferred from a
+ * customer message here, because a text match once turned ordinary failures
+ * into re-logins.
+ */
+export function isAuthorizationFailure(result) {
+  if (result?._state === 'success') return false
+  const code = String(result?.failureType ?? '').trim()
+  return code === '2042' || code === '2034'
 }
 
 export async function withApple2042Recovery(request, recover) {
