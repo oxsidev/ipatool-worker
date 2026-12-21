@@ -11,12 +11,18 @@ const ctx = { waitUntil: vi.fn() } as unknown as ExecutionContext
 function fixture() {
   const values = new Map<string, string>()
   const objects = new Map<string, number>()
+  const metadata = new Map<string, unknown>()
   const kv = {
     get: vi.fn(async (key: string) => values.get(key) ?? null),
-    put: vi.fn(async (key: string, value: string) => { values.set(key, value) }),
+    put: vi.fn(async (key: string, value: string, options?: { metadata?: unknown }) => {
+      values.set(key, value)
+      metadata.set(key, options?.metadata)
+    }),
     delete: vi.fn(async (key: string) => { values.delete(key) }),
-    list: vi.fn(async ({ prefix }: { prefix: string }) => ({
-      keys: [...values.keys()].filter(key => key.startsWith(prefix)).map(name => ({ name })),
+    list: vi.fn(async ({ prefix }: { prefix: string }): Promise<{
+      keys: { name: string; metadata: unknown }[]; list_complete: boolean; cursor?: string
+    }> => ({
+      keys: [...values.keys()].filter(key => key.startsWith(prefix)).map(name => ({ name, metadata: metadata.get(name) })),
       list_complete: true,
     })),
   }
@@ -214,4 +220,98 @@ it('limits archive requests to one page and resumes with the opaque cursor', asy
   const second = await request('/r2/list?cursor=next%2Bpage%3D', { headers })
   expect(await second.json()).toMatchObject({ assets: [{ assetId: 'one' }], nextCursor: null })
   expect(kv.list).toHaveBeenLastCalledWith({ prefix: 'asset:', limit: 100, cursor: 'next+page=' })
+})
+
+describe('KV account backups', () => {
+  const path = '/api/account-backups'
+  const prefix = 'account-backup:'
+  const backup = (email: string) => ({
+    format: 'ipatool-account', version: 1, email, region: 'US',
+    updatedAt: '2026-12-21T00:00:00.000Z',
+    salt: btoa('s'.repeat(16)), iv: btoa('i'.repeat(12)), ciphertext: btoa('c'.repeat(32)),
+  })
+
+  it('requires a session for list, write, read and delete', async () => {
+    const { request, kv } = fixture()
+    for (const [method, target] of [
+      ['GET', path], ['PUT', path], ['GET', path + '/backup'], ['DELETE', path + '/backup'],
+    ]) {
+      expect((await request(target, { method })).status).toBe(401)
+    }
+    expect(kv.list).not.toHaveBeenCalled()
+    expect(kv.put).not.toHaveBeenCalled()
+    expect(kv.delete).not.toHaveBeenCalled()
+  })
+
+  it('writes direct, collision-safe keys and lists metadata using the dedicated prefix', async () => {
+    const { request, authenticate, values, kv } = fixture()
+    const headers = { ...await authenticate(), origin: site, 'content-type': 'application/json' }
+    const first = backup('a+b@example.com')
+    const second = backup('a-b@another.example')
+    const put = (file: unknown) => request(path, { method: 'PUT', headers, body: JSON.stringify(file) })
+    values.set('unrelated-key', 'unrelated-value')
+
+    const responses = await Promise.all([put(first), put(second)])
+    const [a, b] = await Promise.all(responses.map(async response => {
+      expect(response.status).toBe(201)
+      return await response.json() as { name: string }
+    }))
+    expect(a.name).toMatch(/^US-a-b-[0-9a-f]{64}\.json$/)
+    expect(b.name).toMatch(/^US-a-b-[0-9a-f]{64}\.json$/)
+    expect(a.name).not.toBe(b.name)
+    expect(JSON.parse(values.get(prefix + a.name)!)).toEqual(first)
+    expect(JSON.parse(values.get(prefix + b.name)!)).toEqual(second)
+    expect(await (await put(first)).json()).toEqual(a)
+    expect(kv.list).not.toHaveBeenCalled()
+
+    const page = await request(path, { headers })
+    expect(page.headers.get('cache-control')).toBe('no-store')
+    const { ciphertext, salt, iv, ...meta } = first
+    expect(await page.json()).toMatchObject({
+      records: expect.arrayContaining([{ name: a.name, file: meta }]), cursor: null,
+    })
+    expect(kv.list).toHaveBeenCalledTimes(1)
+    expect(kv.list).toHaveBeenCalledWith({ prefix, limit: 100, cursor: undefined })
+
+    const target = path + '/' + a.name
+    expect(await (await request(target, { headers })).json()).toEqual(first)
+    expect((await request(target, { method: 'DELETE', headers })).status).toBe(204)
+    expect((await request(target, { headers })).status).toBe(404)
+    expect(values.has(prefix + b.name)).toBe(true)
+    expect(values.get('unrelated-key')).toBe('unrelated-value')
+  })
+
+  it('returns a cursor even when a KV page is empty', async () => {
+    const { request, authenticate, kv } = fixture()
+    const headers = await authenticate()
+    kv.list.mockResolvedValueOnce({ keys: [], list_complete: false, cursor: 'next==' })
+    expect(await (await request(path, { headers })).json()).toEqual({ records: [], cursor: 'next==' })
+    expect(await (await request(path + '?cursor=next%3D%3D', { headers })).json()).toEqual({
+      records: [], cursor: null,
+    })
+    expect(kv.list).toHaveBeenCalledTimes(2)
+    expect(kv.list).toHaveBeenLastCalledWith({ prefix, limit: 100, cursor: 'next==' })
+  })
+
+  it('rejects invalid keys, unexpected fields, invalid envelopes and oversized requests', async () => {
+    const { request, authenticate, kv } = fixture()
+    const headers = { ...await authenticate(), origin: site, 'content-type': 'application/json' }
+    kv.put.mockClear()
+    for (const name of ['unrelated-key', 'nested/backup', '%2e%2e%2fsession', 'session%3aid']) {
+      expect((await request(path + '/' + name, { method: 'DELETE', headers })).status).toBe(400)
+    }
+    expect(kv.delete).not.toHaveBeenCalled()
+    const file = backup('test@example.com')
+    for (const body of [
+      'null', '[{}]', '{bad-json', JSON.stringify({ ...file, password: 'unexpected' }),
+      JSON.stringify({ ...file, region: '../US' }), JSON.stringify({ ...file, email: 'invalid' }),
+      JSON.stringify({ ...file, updatedAt: '2026-02-31T00:00:00.000Z' }),
+      JSON.stringify({ ...file, iv: 'bad' }),
+    ]) {
+      expect((await request(path, { method: 'PUT', headers, body })).status).toBe(400)
+    }
+    const body = JSON.stringify({ ...file, ciphertext: 'x'.repeat(16 * 1024) })
+    expect((await request(path, { method: 'PUT', headers, body })).status).toBe(413)
+    expect(kv.put).not.toHaveBeenCalled()
+  })
 })

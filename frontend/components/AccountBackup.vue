@@ -1,28 +1,54 @@
 <template>
   <div class="backup">
     <fieldset :disabled="Boolean(busy) || !loaded">
-      <MobileInput
-        v-model="config.url"
-        label="WebDAV 地址"
-        type="url"
-      />
-      <MobileInput
-        v-model="config.username"
-        label="WebDAV 用户名"
-      />
-      <MobileInput
-        v-model="config.password"
-        label="WebDAV 密码"
-        type="password"
-        autocomplete="off"
-      />
-      <MobileInput
-        v-model="config.directory"
-        label="远程目录"
-      />
+      <div
+        v-if="kv"
+        class="actions"
+      >
+        <label>
+          <input
+            type="checkbox"
+            :checked="kvEnabled"
+            @change="toggleKv"
+          >
+          启用 KV 账号同步
+        </label>
+        <InfoHint
+          label="关于 KV 账号同步"
+          :lines="[
+            '备份存放在自己的 Worker KV，无需填写地址或 WebDAV 密码',
+            '仍需使用备份主密码加密，开启后可手动备份和恢复',
+          ]"
+        />
+      </div>
+      <template v-else>
+        <MobileInput
+          v-model="config.url"
+          label="WebDAV 地址"
+          type="url"
+        />
+        <MobileInput
+          v-model="config.username"
+          label="WebDAV 用户名"
+        />
+        <MobileInput
+          v-model="config.password"
+          label="WebDAV 密码"
+          type="password"
+          autocomplete="off"
+        />
+        <MobileInput
+          v-model="config.directory"
+          label="远程目录"
+        />
+      </template>
 
-      <div class="actions">
+      <div
+        v-if="!kv || kvEnabled"
+        class="actions"
+      >
         <MobileButton
+          v-if="!kv"
           size="small"
           :loading="busy === 'test'"
           @click="testConnection"
@@ -40,7 +66,7 @@
           size="small"
           :loading="busy === 'list'"
           :disabled="!ready"
-          @click="openRestore"
+          @click="openRestore()"
         >
           从云端恢复
         </MobileButton>
@@ -58,26 +84,44 @@
 
       <template v-if="mode === 'restore'">
         <p v-if="records.length">
-          请选择要恢复的账号（默认不勾选）
+          {{ kv ? '请选择本页要恢复的账号（默认不勾选）' : '请选择要恢复的账号（默认不勾选）' }}
         </p>
-        <label
+        <div
           v-for="{ name, file, email, error } in records"
           :key="name"
-          class="restore-row"
+          class="restore-item"
         >
-          <span class="restore-row__text">
-            {{ file?.email || email || '旧版账号备份' }}
-            <small v-if="file">{{ file.region }} · {{ formatTime(file.updatedAt) }}</small>
-            <small v-if="error">读取失败 · {{ error }}</small>
-          </span>
-          <input
-            v-if="!error"
-            v-model="selected"
-            type="checkbox"
-            class="restore-row__check"
-            :value="name"
+          <label class="restore-row">
+            <span class="restore-row__text">
+              {{ file?.email || email || '旧版账号备份' }}
+              <small v-if="file">{{ file.region }} · {{ formatTime(file.updatedAt) }}</small>
+              <small v-if="error">读取失败 · {{ error }}</small>
+            </span>
+            <input
+              v-if="!error"
+              v-model="selected"
+              type="checkbox"
+              class="restore-row__check"
+              :value="name"
+            >
+          </label>
+          <MobileButton
+            v-if="kv"
+            size="small"
+            :loading="busy === 'delete' && deleting === name"
+            @click="removeBackup(name, file)"
           >
-        </label>
+            删除备份
+          </MobileButton>
+        </div>
+        <MobileButton
+          v-if="kv && nextCursor"
+          size="small"
+          :loading="busy === 'next'"
+          @click="openRestore(nextCursor)"
+        >
+          下一页
+        </MobileButton>
       </template>
 
       <template v-if="mode === 'backup' || (mode === 'restore' && records.some(record => !record.error))">
@@ -93,7 +137,7 @@
               :lines="[
                 '至少 8 位，短密码有离线爆破风险',
                 '忘记主密码后无法恢复备份',
-                '主密码仅在当前操作中使用，WebDAV 配置保存在此浏览器',
+                kv ? '主密码仅在当前操作中使用' : '主密码仅在当前操作中使用，WebDAV 配置保存在此浏览器',
               ]"
             />
           </template>
@@ -180,7 +224,7 @@
         {{ result.name || result.email }} · {{ result.message }}
       </li>
     </ul>
-    <details v-if="lastBackup">
+    <details v-if="lastBackup && (!kv || kvEnabled)">
       <summary>上次备份 · {{ formatTime(lastBackup.time) }} · {{ summarize(lastBackup.results) }}</summary>
       <ul class="results">
         <li
@@ -208,8 +252,13 @@ import { backupAccounts, importAccounts, listBackups, previewRestore } from '../
 import { readBackupSetting, writeBackupSetting } from '../utils/backupSettings.js'
 import { listAppleAccounts, loadAppleAccount, saveAppleAccount } from '../utils/credentials.js'
 import { createDav, davDefaults } from '../utils/webdav.js'
+import { backupToKv, deleteKvBackup, kvEnabledSetting, listKvBackups, loadKvBackup, readKvEnabled } from '../utils/kvBackup.js'
 
-defineProps({ ready: Boolean })
+const props = defineProps({ ready: Boolean, kv: Boolean })
+const kvEnabled = ref(false)
+const nextCursor = ref(null)
+const deleting = ref('')
+const lastBackupKey = props.kv ? 'kvLastBackup' : 'lastBackup'
 const emit = defineEmits(['restored'])
 const config = reactive({ ...davDefaults })
 const loaded = ref(false)
@@ -234,14 +283,38 @@ const localEmails = ref(new Set())
 
 onMounted(async () => {
   try {
-    Object.assign(config, await readBackupSetting('config'))
-    lastBackup.value = await readBackupSetting('lastBackup')
+    if (props.kv) kvEnabled.value = await readKvEnabled()
+    else Object.assign(config, await readBackupSetting('config'))
+    lastBackup.value = await readBackupSetting(lastBackupKey)
   } catch {
     status.value = '读取本地备份设置失败'
+    tone.value = 'error'
   } finally {
     loaded.value = true
   }
 })
+
+function toggleKv(event) {
+  const enabled = event.target.checked
+  event.target.checked = kvEnabled.value
+  clearFlow()
+  return run('toggle', '正在保存 KV 设置…', async () => {
+    await writeBackupSetting(kvEnabledSetting, enabled)
+    kvEnabled.value = enabled
+    status.value = enabled ? '已启用 KV 账号同步' : '已关闭 KV 账号同步'
+  })
+}
+
+function removeBackup(name, file) {
+  if (!window.confirm(`删除 ${file.email}（${file.region}）在 Worker KV 中的备份？`)) return
+  deleting.value = name
+  return run('delete', '正在删除备份…', async () => {
+    await deleteKvBackup(name)
+    records.value = records.value.filter(record => record.name !== name)
+    selected.value = selected.value.filter(value => value !== name)
+    status.value = '备份已删除'
+  }).finally(() => { deleting.value = '' })
+}
 
 function formatTime(value) {
   return new Date(value).toLocaleString()
@@ -257,6 +330,7 @@ function clearFlow() {
   master.value = ''
   confirmation.value = ''
   records.value = []
+  nextCursor.value = null
   selected.value = []
   preview.value = []
   restoreResults.value = []
@@ -280,10 +354,9 @@ async function run(action, pending, operation) {
     const message = error.message || '操作失败'
     status.value = message
     tone.value = 'error'
-    retryable.value = true
+    retryable.value = !['toggle', 'delete', 'next'].includes(action)
     if (/离线|网络/.test(message) || error.offline) {
       tone.value = 'warning'
-      retryable.value = true
     }
   } finally {
     busy.value = ''
@@ -319,7 +392,7 @@ function retryLast() {
 
 // 网络恢复后自动重试被离线打断的备份/恢复
 watch(online, (isOnline, wasOnline) => {
-  if (isOnline && !wasOnline && retryable.value && lastAction.value && !busy.value) {
+  if (!props.kv && isOnline && !wasOnline && retryable.value && lastAction.value && !busy.value) {
     retryLast()
   }
 })
@@ -345,30 +418,40 @@ function runBackup() {
     if (master.value !== confirmation.value) throw new Error('两次输入的主密码不一致')
     const password = master.value
     master.value = confirmation.value = ''
-    const dav = configuredDav()
+    const dav = props.kv ? null : configuredDav()
     const emails = await listAppleAccounts()
-    const results = await backupAccounts(emails, loadAppleAccount, dav, password)
+    const results = props.kv
+      ? await backupToKv(emails, loadAppleAccount, password)
+      : await backupAccounts(emails, loadAppleAccount, dav, password)
     lastBackup.value = { time: new Date().toISOString(), results }
     mode.value = ''
     const summary = results.length ? `备份完成 · ${summarize(results)}` : '本地没有可备份的账号'
     status.value = summary
     try {
-      await writeBackupSetting('lastBackup', { time: lastBackup.value.time, results })
+      await writeBackupSetting(lastBackupKey, { time: lastBackup.value.time, results })
     } catch {
       status.value = `${summary} · 保存备份结果失败`
     }
-    await rememberConfig(status.value)
+    if (!props.kv) await rememberConfig(status.value)
   })
 }
 
-function openRestore() {
-  clearFlow()
-  return run('list', '正在读取云端账号…', async () => {
-    records.value = await listBackups(configuredDav())
+function openRestore(cursor = null) {
+  if (!cursor) clearFlow()
+  return run(cursor ? 'next' : 'list', '正在读取云端账号…', async () => {
+    if (props.kv) {
+      const page = await listKvBackups(cursor)
+      clearFlow()
+      records.value = page.records
+      nextCursor.value = page.cursor
+    } else {
+      records.value = await listBackups(configuredDav())
+    }
     mode.value = 'restore'
-    const summary = records.value.length ? '云端备份列表已读取' : '云端目录中没有账号备份'
+    const summary = records.value.length ? '云端备份列表已读取'
+      : nextCursor.value ? '此页没有可用备份，可继续读取下一页' : '云端没有账号备份'
     status.value = summary
-    await rememberConfig(summary)
+    if (!props.kv) await rememberConfig(summary)
   })
 }
 
@@ -377,7 +460,9 @@ function runPreview() {
     if (master.value.length < 8) throw new Error('主密码至少 8 位')
     const password = master.value
     master.value = ''
-    const { entries, failures } = await previewRestore(records.value, new Set(selected.value), password)
+    const { entries, failures } = await previewRestore(
+      records.value, new Set(selected.value), password, props.kv ? loadKvBackup : undefined,
+    )
     restoreResults.value = failures
     if (!entries.length) {
       status.value = '所选账号均解密失败'
@@ -426,6 +511,8 @@ fieldset { border: 0; padding: 0; margin: 0; min-width: 0; display: grid; gap: v
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
 }
+.restore-item:has(button) { display: flex; align-items: center; gap: var(--space-2); }
+.restore-item:has(button) .restore-row { flex: 1; min-width: 0; }
 .restore-row__text { min-width: 0; overflow-wrap: anywhere; }
 .restore-row small { display: block; color: var(--color-text-muted); }
 .restore-row__check {

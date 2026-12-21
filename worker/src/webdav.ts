@@ -1,11 +1,11 @@
+import { BodyTooLarge, limitedBody } from './limited-body'
+
 const MAX_BYTES = 256 * 1024
 const METHODS = new Set(['PROPFIND', 'MKCOL', 'PUT', 'GET', 'HEAD'])
 // Only statuses the client actually interprets on success. Everything else is
 // upstream failure detail and must not reach the page.
 const OK_STATUS = new Set([200, 201, 204, 207])
 const TIMEOUT_MS = 15_000
-
-class BodyTooLarge extends Error {}
 
 function targetUrl(raw: string): URL {
   const url = new URL(raw)
@@ -32,38 +32,6 @@ function targetUrl(raw: string): URL {
   return url
 }
 
-async function limitedBody(message: Request | Response): Promise<ArrayBuffer | null> {
-  const reader = message.body?.getReader()
-  if (Number(message.headers.get('content-length')) > MAX_BYTES) {
-    void reader?.cancel().catch(() => {})
-    throw new BodyTooLarge()
-  }
-  if (!reader) return null
-  const chunks: Uint8Array[] = []
-  let length = 0
-  try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      length += value.byteLength
-      if (length > MAX_BYTES) {
-        void reader.cancel().catch(() => {})
-        throw new BodyTooLarge()
-      }
-      chunks.push(value)
-    }
-  } finally {
-    reader.releaseLock()
-  }
-  const bytes = new Uint8Array(length)
-  let offset = 0
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset)
-    offset += chunk.byteLength
-  }
-  return bytes.buffer
-}
-
 export async function handleWebDav(request: Request, fetchUpstream = fetch): Promise<Response> {
   const headers = { 'cache-control': 'no-store', 'content-type': 'text/plain; charset=utf-8' }
   const error = (code: number, message: string) => new Response(message, { status: code, headers })
@@ -88,7 +56,7 @@ export async function handleWebDav(request: Request, fetchUpstream = fetch): Pro
 
   const signal = AbortSignal.timeout(TIMEOUT_MS)
   try {
-    const body = await limitedBody(request)
+    const body = await limitedBody(request, MAX_BYTES)
     if (method !== 'PUT' && body?.byteLength) return error(400, 'Unexpected request body')
     const upstreamHeaders = new Headers({ authorization })
     if (method === 'PROPFIND') upstreamHeaders.set('depth', depth)
@@ -113,7 +81,7 @@ export async function handleWebDav(request: Request, fetchUpstream = fetch): Pro
       return error(502, 'WebDAV request failed')
     }
 
-    const data = await limitedBody(upstream)
+    const data = await limitedBody(upstream, MAX_BYTES)
     return new Response(data, {
       status: upstream.status,
       headers: { ...headers, 'content-type': 'application/octet-stream' },

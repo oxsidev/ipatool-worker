@@ -1,3 +1,4 @@
+import { accountBackupPath, handleAccountBackups } from './account-backups'
 import { errorResponse } from './errors'
 import { handleWebDav } from './webdav'
 import { getSessionId, handleLogin, handleLogout, handleWhoami, requireSession } from './auth'
@@ -72,6 +73,12 @@ async function route(
     const session = await requireSession(env, request)
     if (session instanceof Response) return session
     return handleWebDav(request)
+  }
+
+  if (path === accountBackupPath || path.startsWith(accountBackupPath + '/')) {
+    const session = await requireSession(env, request)
+    if (session instanceof Response) return session
+    return handleAccountBackups(request, url, env.KV)
   }
 
   // Versions lookup (requires session)
