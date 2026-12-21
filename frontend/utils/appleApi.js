@@ -1,3 +1,4 @@
+import { classifyAppleLoginState, failureCode, failureText, LOGIN_STATES } from './appleLoginState.js'
 // High-level client for Apple's iTunes private API.
 // Routes through the Worker's /apple/proxy endpoint (allow-listed Apple
 // hosts only). The Worker is fully trusted in this single-user private
@@ -248,24 +249,11 @@ export function storefrontHeader(region) {
  * two-factor prompt comes back as `-1006` / `-1007` (or carries
  * `verificationRequired`), and only that is reported as `mfa`.
  */
-const MFA_FAILURE_TYPES = new Set(['-1006', '-1007', 'mfaRequired', 'verificationRequired'])
-
-function isMfaChallenge(result) {
-  const failureType = String(result?.failureType ?? '')
-  if (MFA_FAILURE_TYPES.has(failureType)) return true
-  if (result?.verificationRequired === true) return true
-  const message = String(result?.customerMessage || '')
-  return /验证码|verification code|two-factor|two factor|two-step|two step/i.test(message)
-}
-
-function failureMessageFor(result) {
-  if (result._state === 'failure') return result.customerMessage
-  if (isMfaChallenge(result)) return 'Apple 账号需要二次验证码'
-  if (String(result.failureType ?? '') === '-5000') return 'Apple ID 或密码不正确，请重新输入'
-  if (/locked|disabled/i.test(String(result.customerMessage || ''))) {
-    return 'Apple 账号已锁定或停用，请先到 Apple 官网恢复账号'
-  }
-  return 'Apple 登录失败，请核对账号和密码后重试'
+function withLoginState(result) {
+  const appleCustomerMessage = result.customerMessage || result.dialog?.customerMessage
+    || result.dialog?.explanation || result.dialog?.message || ''
+  const loginState = classifyAppleLoginState(result)
+  return { ...result, appleCustomerMessage, loginState, needsMfa: loginState === LOGIN_STATES.mfaRequired }
 }
 
 /**
@@ -497,21 +485,23 @@ export class Store {
           customerMessage: '无法解析 Apple 的响应，请稍后重试',
         }
       }
-      if (r.status >= 400 && !result?.failureType && !result?.customerMessage) throw upstreamError(r)
+      if (r.status >= 400 && !failureText(result) && classifyAppleLoginState(result) === LOGIN_STATES.unknown) throw upstreamError(r)
       lastResult = result
 
       // Apple sometimes answers the first sign-in with https://-5000 even for a
       // correct password; replaying once is the documented workaround. A
       // verification-code reply is not retried — that needs the user's code.
-      if (round === 1 && String(result?.failureType ?? '') === '-5000' && !cleanMfa) continue
+      if (round === 1 && failureCode(result) === '-5000' && !cleanMfa
+        && classifyAppleLoginState(result) === LOGIN_STATES.credentialsError) continue
       break
     }
 
     const out = { ...(lastResult || {}) }
-    const success = Boolean(lastResult?.dsPersonId || lastResult?.passwordToken)
+    const success = Boolean(lastResult?.dsPersonId && lastResult?.passwordToken)
     if (success) {
       delete out.customerMessage
       out._state = 'success'
+      out.loginState = LOGIN_STATES.authenticated
       const ai = lastResult.accountInfo || {}
       const addr = ai.address || {}
       const display = [addr.firstName, addr.lastName].filter(Boolean).join(' ').trim()
@@ -526,21 +516,21 @@ export class Store {
       return out
     }
 
-    // Some failures only carry the text in dialog.explanation.
-    const originalMessage = out.customerMessage || out.dialog?.explanation || ''
-    if (!out.customerMessage && originalMessage) out.customerMessage = originalMessage
-    const guided = failureMessageFor({ ...lastResult, customerMessage: originalMessage })
-    // A region mismatch has to stay in the text: the guided fallback would
-    // hide it, and the account screen classifies "区域不符" from that text.
-    out.customerMessage = /storefront|not in this store|not valid for use in the|区域不符|地区不一致|商店不一致/i.test(originalMessage)
-      ? originalMessage
-      : guided
-    out._state = 'failure'
-    if (isMfaChallenge(lastResult)) out.needsMfa = true
-    return out
+    const failure = withLoginState(out)
+    const messages = {
+      [LOGIN_STATES.mfaRequired]: 'Apple 账号需要二次验证码',
+      [LOGIN_STATES.credentialsError]: 'Apple ID 或密码不正确，请重新输入',
+      [LOGIN_STATES.locked]: 'Apple 账号已锁定或停用，请先到 Apple 官网恢复账号',
+    }
+    return {
+      ...failure,
+      _state: 'failure',
+      customerMessage: messages[failure.loginState] || failure.appleCustomerMessage
+        || 'Apple 登录失败，请核对账号和密码后重试',
+    }
   }
 
-  async ensureLicense(appIdentifier, appVerId, authInfo) {
+  async ensureLicense(appIdentifier, appVerId, authInfo, { signal } = {}) {
     const url = this._storeEndpoint('buyProduct')
     const fields = {
       appExtVrsId: appVerId || '0',
@@ -562,16 +552,19 @@ export class Store {
       url,
       method: 'POST',
       headers: this._storeHeaders(authInfo),
+      signal,
       bodyBytes: new TextEncoder().encode(bodyXml),
     })
     this._observePod(r.headers, r.finalUrl || url)
-    const result = parseAppleResult(r)
-    const failureType = result?.failureType || ''
-    result._state = failureType ? 'failure' : 'success'
+    const result = withLoginState(parseAppleResult(r))
+    const hasDialog = result.dialog && typeof result.dialog === 'object'
+      && Object.keys(result.dialog).length > 0
+    const blocked = failureCode(result) || result.needsMfa || hasDialog || failureText(result)
+    result._state = blocked ? 'failure' : 'success'
     return result
   }
 
-  async downloadProduct(appIdentifier, appVerId, authInfo) {
+  async downloadProduct(appIdentifier, appVerId, authInfo, { signal } = {}) {
     const url = this._storeEndpoint('volumeStoreDownloadProduct')
     const fields = {
       creditDisplay: '',
@@ -587,14 +580,16 @@ export class Store {
       url,
       method: 'POST',
       headers: this._storeHeaders(authInfo),
+      signal,
       bodyBytes: new TextEncoder().encode(bodyXml),
     })
     this._observePod(r.headers, r.finalUrl || url)
-    const result = normalizeDownloadFailure(parseAppleResult(r))
+    const result = withLoginState(parseAppleResult(r))
+    if (!result.needsMfa && result.loginState === LOGIN_STATES.unknown) normalizeDownloadFailure(result)
     const failureType = result?.failureType || ''
     const songList = Array.isArray(result?.songList) ? result.songList : []
-    result._state = failureType || songList.length === 0 ? 'failure' : 'success'
-    if (result._state === 'failure') result.customerMessage = downloadFailureMessage(result)
+    result._state = failureType || result.needsMfa || songList.length === 0 ? 'failure' : 'success'
+    if (result._state === 'failure' && !result.needsMfa) result.customerMessage = downloadFailureMessage(result)
     return result
   }
 }
@@ -606,7 +601,7 @@ function parseAppleResult(response) {
   } catch {
     // The parser error can contain Apple response data.
   }
-  if (response.status >= 400 && !result?.failureType) throw upstreamError(response)
+  if (response.status >= 400 && !failureText(result) && classifyAppleLoginState(result) === LOGIN_STATES.unknown) throw upstreamError(response)
   if (result && typeof result === 'object' && !Array.isArray(result) && Object.keys(result).length) return result
   throw new RequestError('unknown')
 }

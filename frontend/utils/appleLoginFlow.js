@@ -64,7 +64,7 @@ function finished(state, extra) {
   }
 }
 
-function codeStep(state, error) {
+export function codeStep(state, error) {
   return finished(state, {
     step: LOGIN_STEPS.code,
     challengeActive: true,
@@ -96,7 +96,7 @@ function expiredChallenge(state) {
     step: LOGIN_STEPS.failed,
     email: state.email,
     state: LOGIN_STATES.mfaRequired,
-    error: `验证码已连续输错 ${MAX_CODE_ATTEMPTS} 次，这次验证已结束。请从第一步重新输入账号和密码，Apple 会推送新的验证码`,
+    error: `验证码已连续输错 ${MAX_CODE_ATTEMPTS} 次，请从第一步重新输入账号和密码，Apple 会推送新的验证码`,
     retryable: false,
     detail: null,
   }
@@ -132,7 +132,7 @@ export async function submitLogin(state, { store = new Store(), password, code =
 
     const outcome = result?._state === 'success'
       ? LOGIN_STATES.authenticated
-      : classifyAppleLoginState(result, { hadCode: Boolean(currentCode) })
+      : classifyAppleLoginState(result)
 
     if (outcome === LOGIN_STATES.authenticated) {
       return finished(next, {
@@ -194,19 +194,31 @@ export async function retryTransientAppleLogin(attempt, { signal, onRetry, sleep
   }))
   try {
     for (let retry = 1; ; retry++) {
-      const result = await attempt()
+      signal?.throwIfAborted()
+      let result
+      let throttled
+      try {
+        result = await attempt()
+      } catch (error) {
+        signal?.throwIfAborted()
+        // An explicit throttle is safe to retry. An interrupted or timed-out
+        // response could already have opened a challenge upstream.
+        if (error?.status !== 429) throw error
+        throttled = error
+      }
       signal?.throwIfAborted()
       if (result?._state === 'success') return result
       if (classifyAppleLoginState(result) === LOGIN_STATES.mfaRequired) return result
-      const kind = classifyAppleLoginFailure(result || {})
+      const kind = classifyAppleLoginFailure(result ?? throttled)
       if ((kind === 'temporary' || kind === 'rate-limit') && retry <= MAX_LOGIN_RETRIES) {
-        const delay = loginRetryDelay(retry, kind === 'rate-limit' ? result.retryAfter : undefined)
+        const delay = loginRetryDelay(retry, kind === 'rate-limit' ? (result ?? throttled)?.retryAfter : undefined)
         if (delay <= 10_000) {
           onRetry?.({ retry, maxRetries: MAX_LOGIN_RETRIES, retryAt: (now ? now() : Date.now()) + delay })
           await wait(delay)
           continue
         }
       }
+      if (throttled) throw throttled
       return result
     }
   } finally {

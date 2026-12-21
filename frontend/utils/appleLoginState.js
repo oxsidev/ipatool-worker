@@ -13,9 +13,7 @@
 //   accepted and the code was just pushed to the trusted device. Treating it
 //   as a plain failure is what made the UI say "login failed" while the phone
 //   was already showing a code.
-// - `failureType` arrives as a *number* in the plist, and the code class is
-//   spelled out in the text (`Verification code required`). A classifier that
-//   only compared strings missed both shapes.
+// - Plists may carry an integer failureType or a nested verification dialog.
 // - `-1006` / `-1007` are Apple's explicit verification challenges.
 // - `-5000` ("check the account information you entered") is a credentials
 //   answer. It is replayed once by Store.authenticate because Apple sends it
@@ -57,9 +55,10 @@ export function failureText(result) {
   const dialog = result.dialog && typeof result.dialog === 'object' ? result.dialog : {}
   const parts = [
     result.failureType,
-    result.customerMessage,
+    result.appleCustomerMessage ?? result.customerMessage,
     result.message,
-    dialog.message,
+    dialog.customerMessage,
+    typeof result.dialog === 'string' ? result.dialog : dialog.message,
     dialog.explanation,
     dialog.title,
     result.metrics?.messageCode,
@@ -72,51 +71,37 @@ export function failureText(result) {
 
 export function failureCode(result) {
   if (result == null || typeof result !== 'object') return ''
-  const raw = result.failureType ?? ''
-  return String(raw).trim()
+  return [result.failureType, result.dialog?.failureType, result.metrics?.messageCode]
+    .map((value) => String(value ?? '').trim())
+    .find(Boolean) || ''
 }
 
 function isSuccess(result) {
   if (!result || typeof result !== 'object') return false
   if (result._state === 'success') return true
-  return Boolean(result.dsPersonId || result.passwordToken)
+  return Boolean(result.dsPersonId && result.passwordToken)
 }
 
-function isExplicitMfa(result) {
-  const token = `${failureCode(result)} ${failureText(result)}`
-  if (MFA_FAILURE_TYPES.has(failureCode(result))) return true
-  if (result?.verificationRequired === true) return true
-  return MFA_MESSAGE.test(token)
-}
-
-/**
- * Classify a finished attempt.
- *
- * `hadCode` says whether this attempt already carried a verification code,
- * which separates "Apple just pushed a code, ask for it" from "the code we
- * sent was rejected".
- */
-export function classifyAppleLoginState(result, { hadCode = false } = {}) {
-  if (isSuccess(result)) return LOGIN_STATES.authenticated
+export function classifyAppleLoginState(result) {
   if (result == null || typeof result !== 'object') return LOGIN_STATES.unknown
-
   if (result.sap || failureCode(result) === 'SapSigningError') return LOGIN_STATES.unknown
+  if (result.loginState) return result.loginState
+  if (isSuccess(result)) return LOGIN_STATES.authenticated
 
   const text = failureText(result)
   const code = failureCode(result)
-
-  // Apple's numberless "bad login" prompt for an account with two-factor on:
-  // the password was accepted and the code has been pushed.
-  if (!hadCode && !code && /MZFinance\.BadLogin/i.test(text)) return LOGIN_STATES.mfaRequired
-
-  if (isExplicitMfa(result)) return LOGIN_STATES.mfaRequired
-  if (code === '-5000' || CREDENTIAL_MESSAGE.test(text)) return LOGIN_STATES.credentialsError
+  if (MFA_FAILURE_TYPES.has(code) || result.verificationRequired === true
+    || result.dialog?.verificationRequired === true) return LOGIN_STATES.mfaRequired
+  if (code === '-5000') return LOGIN_STATES.credentialsError
+  if (SESSION_FAILURE_TYPES.has(code)) return LOGIN_STATES.unknown
+  if (result.needsMfa || (!code && /MZFinance\.BadLogin\.Configurator_message/i.test(text))) {
+    return LOGIN_STATES.mfaRequired
+  }
+  if (CREDENTIAL_MESSAGE.test(text)) return LOGIN_STATES.credentialsError
   if (LOCKED_MESSAGE.test(text)) return LOGIN_STATES.locked
   if (REGION_MESSAGE.test(text)) return LOGIN_STATES.regionMismatch
+  if (MFA_MESSAGE.test(text)) return LOGIN_STATES.mfaRequired
   if (RATE_MESSAGE.test(text)) return LOGIN_STATES.transient
-  // A dead session is not a credentials answer and not a code prompt: the
-  // caller has to start a fresh sign-in.
-  if (SESSION_FAILURE_TYPES.has(code)) return LOGIN_STATES.unknown
   if (result.network || result.code === 'network' || result.code === 'timeout') return LOGIN_STATES.transient
   if (typeof result.status === 'number' && (result.status === 429 || result.status >= 500)) {
     return LOGIN_STATES.transient

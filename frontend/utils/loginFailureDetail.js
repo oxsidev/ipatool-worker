@@ -1,3 +1,4 @@
+import { failureText } from './appleLoginState.js'
 import { classifyAppleLoginFailure } from './appleLoginRetry.js'
 
 // Outer copy for login failures. Retry policy stays in appleLoginRetry.js;
@@ -51,15 +52,6 @@ const COPY = {
   },
 }
 
-function collectText(input) {
-  if (input == null) return ''
-  if (typeof input === 'string') return input
-  const dialog = input.dialog && typeof input.dialog === 'object' ? input.dialog.message : ''
-  return [input.failureType, input.customerMessage, input.message, dialog, input.code]
-    .filter((part) => part != null && String(part).trim())
-    .join(' ')
-}
-
 function isRegionMismatch(text) {
   return /storefront|not in this store|not valid for use in the|account not in this store|区域不符|地区不一致|商店不一致/i.test(text)
 }
@@ -70,20 +62,13 @@ function isExpired(text) {
 
 export function describeLoginFailure(input = {}) {
   const source = typeof input === 'string' ? { customerMessage: input } : (input || {})
-  const text = collectText(source)
+  const text = failureText(source)
   if (source.sap || source.failureType === 'SapSigningError') {
     return { kind: 'unknown', ...COPY.unknown }
   }
-  const base = classifyAppleLoginFailure({
-    failureType: source.failureType,
-    customerMessage: text,
-    status: source.status,
-    network: source.network,
-    sap: source.sap,
-    proxy: source.proxy,
-  })
+  const base = classifyAppleLoginFailure(source)
   let kind = base
-  if (base !== 'locked' && base !== 'mfa') {
+  if (base !== 'locked' && base !== 'mfa' && base !== 'credentials') {
     if (isRegionMismatch(text)) kind = 'region'
     else if (isExpired(text)) kind = 'expired'
     else if (source.purpose === 'purchase-status' && (source.status === 401 || source.code === 'auth') && base !== 'rate-limit') {

@@ -181,13 +181,16 @@
                 v-if="!retry"
                 type="default"
                 size="small"
-                @click="resetAddForm"
+                @click="onCancelAdd"
               >
                 取消
               </MobileButton>
             </div>
 
-            <AppleLoginRetry :retry="retry" @cancel="resetAddForm" />
+            <AppleLoginRetry
+              :retry="retry"
+              @cancel="onCancelAdd"
+            />
             <p
               v-if="addForm.success"
               class="add-account-form__success"
@@ -346,7 +349,7 @@ defineProps({ loggingOut: Boolean })
 const emit = defineEmits(['logout', 'navigate-to-appearance'])
 const appStore = useAppStore()
 const { darkModeLabel } = useDark()
-const { retry, start: startLogin } = useAppleLoginRetry()
+const { retry, start: startLogin, cancel: abortLogin } = useAppleLoginRetry()
 const accountManager = useAppleAccountManager()
 const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'dev'
 
@@ -367,7 +370,6 @@ const deletingEmail = ref('')
 const addForm = reactive({
   email: savedDraft.email,
   password: '',
-  needsMfa: false,
   verifying: false,
   error: '',
   retryable: false,
@@ -460,10 +462,10 @@ async function onDeleteAccount(email) {
 }
 
 function resetAddForm() {
+  loginStore = undefined
   showAddForm.value = false
   addForm.email = ''
   addForm.password = ''
-  addForm.needsMfa = false
   addForm.verifying = false
   addForm.error = ''
   addForm.retryable = false
@@ -474,7 +476,17 @@ function resetAddForm() {
 }
 
 /** 取消第二步：丢掉半成品登录，不保存任何账号或 token，回到第一步 */
+function onCancelAdd() {
+  if (addForm.verifying || codeStep.value) onCancelCode()
+  else resetAddForm()
+}
+
+let loginStore
+
 function onCancelCode() {
+  abortLogin()
+  loginStore = undefined
+  addForm.password = ''
   loginState.value = cancelLoginState(loginState.value)
   addForm.error = loginState.value.error
   addForm.retryable = false
@@ -500,21 +512,21 @@ async function onAddAccount(code = '') {
   addForm.retryable = false
   addForm.success = ''
   addForm.verifying = true
-  loginState.value = { ...state, email: state.email || addForm.email, submitting: true }
+  if (!codeStep.value) loginStore = new Store()
 
   try {
-    const next = await submitLogin(loginState.value, {
-      store: new Store(),
+    const next = await submitLogin({ ...state, email: codeStep.value ? state.email : addForm.email }, {
+      store: loginStore,
       password: addForm.password,
       code,
       signal: login.signal,
       onRetry: login.onRetry,
     })
+    login.signal.throwIfAborted()
     loginState.value = next
 
     if (next.step !== LOGIN_STEPS.done) {
       // 需要验证码是正常的一步，不是登录失败：界面切到第 2 步。
-      addForm.needsMfa = next.state === 'mfa_required'
       addForm.error = next.error
       addForm.retryable = Boolean(next.retryable)
       if (next.step === LOGIN_STEPS.failed) addForm.password = ''
@@ -533,8 +545,9 @@ async function onAddAccount(code = '') {
         dsPersonId: result.dsPersonId,
         passwordToken: result.passwordToken,
         region: identified.region || result.region || '',
-      })
+      }, { signal: login.signal })
     } catch {
+      login.signal.throwIfAborted()
       // Apple accepted the login but the browser refused to store it; saying
       // "added" here would promise an account that will not be there later.
       loginState.value = restartLogin(next)
@@ -549,8 +562,7 @@ async function onAddAccount(code = '') {
     Toast.success('Apple 账号已添加')
   } catch (e) {
     if (login.signal.aborted) {
-      addForm.error = '已取消 Apple 登录'
-      loginState.value = restartLogin(loginState.value)
+      return
     } else if (e.offline || e.code === 'network') {
       addForm.error = OFFLINE_ERROR
       addForm.offline = true

@@ -59,7 +59,6 @@
       <MobileButton
         type="default"
         size="medium"
-        :disabled="busy"
         @click="$emit('cancel')"
       >
         取消

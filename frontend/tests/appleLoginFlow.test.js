@@ -93,6 +93,8 @@ const BAG = `<?xml version="1.0" encoding="UTF-8"?>
 
 // Apple's numberless two-factor prompt: what a correct password on a
 // two-factor account actually answers on the first step.
+const AUTH_OK = `<plist><dict><key>dsPersonId</key><string>42</string><key>passwordToken</key><string>mock-session</string></dict></plist>`
+
 const BAD_LOGIN_PROMPT = `<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <plist version="1.0"><dict>
 <key>customerMessage</key><string>MZFinance.BadLogin.Configurator_message</string>
@@ -157,24 +159,70 @@ function recordingStorage(t) {
 //    a failure, and a wrong password never opens the code step.
 // ---------------------------------------------------------------------------
 
-test('the password step sends attempt 4 and a challenge is not replayed', async (t) => {
+test('proxy plist opens the code step, counts a rejected code and completes with a session', async (t) => {
   noDocument(t)
+  let posts = 0
   const calls = stubFetch(t, (payload) => {
     if (payload.method === 'GET') return proxyReply(BAG)
-    return proxyReply(BAD_LOGIN_PROMPT)
+    posts += 1
+    return proxyReply(posts < 3 ? BAD_LOGIN_PROMPT : AUTH_OK)
   })
+  const options = { store: new Store(), password: 'synthetic' }
+  let state = await submitLogin({ ...initialLoginState(), email: 'user@example.com' }, options)
+  assert.equal(state.step, LOGIN_STEPS.code)
+  assert.equal(state.error, '')
+  assert.equal(posts, 1)
+  state = await submitLogin(state, { ...options, code: '000001' })
+  assert.equal(state.step, LOGIN_STEPS.code)
+  assert.equal(state.codeAttempts, 1)
+  assert.equal(state.auth, null)
+  state = await submitLogin(state, { ...options, code: '000002' })
+  assert.equal(state.step, LOGIN_STEPS.done)
+  assert.ok(state.auth.passwordToken)
+  assert.deepEqual(bodies(calls).map(body => body.match(/<key>attempt<\/key><string>(\d)/)?.[1]), ['4', '2', '2'])
+})
 
-  const store = new Store()
-  const result = await store.authenticate('user@example.com', 'secret', '')
+for (const [name, fields, expected] of [
+  ['password error with code text', '<key>failureType</key><integer>-5000</integer><key>customerMessage</key><string>verification code</string>', LOGIN_STATES.credentialsError],
+  ['numeric -1006', '<key>failureType</key><integer>-1006</integer>', LOGIN_STATES.mfaRequired],
+  ['numeric -1007', '<key>failureType</key><integer>-1007</integer>', LOGIN_STATES.mfaRequired],
+  ['explicit challenge', '<key>failureType</key><integer>-5000</integer><key>verificationRequired</key><true/>', LOGIN_STATES.mfaRequired],
+  ['nested dialog', '<key>dialog</key><dict><key>explanation</key><string>Enter the verification code</string></dict>', LOGIN_STATES.mfaRequired],
+]) {
+  test(`Store classifies ${name} from the proxy plist`, async (t) => {
+    noDocument(t)
+    const calls = stubFetch(t, (payload) => proxyReply(payload.method === 'GET' ? BAG : `<plist><dict>${fields}</dict></plist>`))
+    const result = await new Store().authenticate('user@example.com', 'synthetic')
+    assert.equal(result.loginState, expected)
+    assert.equal(result.needsMfa, expected === LOGIN_STATES.mfaRequired)
+    assert.equal(bodies(calls).length, result.needsMfa ? 1 : 2)
+  })
+}
 
-  // One request only: a verification challenge is the user's to answer, so the
-  // first step is never replayed behind their back.
-  assert.equal(bodies(calls).length, 1)
-  assert.match(bodies(calls)[0], /<key>attempt<\/key><string>4<\/string>/)
-  // The store still reports this as a failure that is not a -5000; the
-  // structured state (below) is what says "ask for the code".
-  assert.equal(result._state, 'failure')
-  assert.equal(result.needsMfa, undefined)
+test('aborting in-flight verification discards a late successful proxy response', async (t) => {
+  noDocument(t)
+  const controller = new AbortController()
+  let respond
+  let started
+  const startedCode = new Promise((resolve) => { started = resolve })
+  stubFetch(t, (payload) => {
+    if (payload.method === 'GET') return proxyReply(BAG)
+    if (Buffer.from(payload.body, 'base64').includes('<key>attempt</key><string>4</string>')) {
+      return proxyReply(BAD_LOGIN_PROMPT)
+    }
+    return new Promise((resolve) => {
+      respond = resolve
+      started()
+    })
+  })
+  const options = { store: new Store(), password: 'synthetic', signal: controller.signal }
+  const state = await submitLogin({ ...initialLoginState(), email: 'user@example.com' }, options)
+  const pending = submitLogin(state, { ...options, code: '000001' })
+  await startedCode
+  controller.abort()
+  respond(proxyReply(AUTH_OK))
+  await assert.rejects(pending, { name: 'AbortError' })
+  assert.equal(cancelLogin(state).auth, null)
 })
 
 test('classification reads numeric failure types, explicit codes, and nested dialog text', () => {
@@ -191,11 +239,6 @@ test('classification reads numeric failure types, explicit codes, and nested dia
   assert.equal(
     classifyAppleLoginState({ customerMessage: 'MZFinance.BadLogin.Configurator_message' }),
     LOGIN_STATES.mfaRequired,
-  )
-  // The same prompt after a code was sent is a rejected code.
-  assert.equal(
-    classifyAppleLoginState({ customerMessage: 'MZFinance.BadLogin.Configurator_message' }, { hadCode: true }),
-    LOGIN_STATES.credentialsError,
   )
   assert.equal(classifyAppleLoginState({ customerMessage: 'This account is locked' }), LOGIN_STATES.locked)
   assert.equal(classifyAppleLoginState({ customerMessage: 'not valid for use in the US store' }), LOGIN_STATES.regionMismatch)

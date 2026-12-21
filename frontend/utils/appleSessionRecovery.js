@@ -1,3 +1,5 @@
+import { failureCode, SESSION_FAILURE_TYPES } from './appleLoginState.js'
+
 /**
  * A dead session, exactly. 2034 and 2042 are the same class in the Rust
  * implementation (`is_session_auth_failure`); nothing is ever inferred from a
@@ -6,8 +8,7 @@
  */
 export function isAuthorizationFailure(result) {
   if (result?._state === 'success') return false
-  const code = String(result?.failureType ?? '').trim()
-  return code === '2042' || code === '2034'
+  return SESSION_FAILURE_TYPES.has(failureCode(result))
 }
 
 export async function withApple2042Recovery(request, recover) {

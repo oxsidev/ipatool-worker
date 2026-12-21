@@ -99,7 +99,7 @@ test('login failures for expiry, lock, verification, and region each have their 
   const cases = [
     [{ failureType: '2042', customerMessage: 'Sign in to the iTunes Store' }, 'expired', '登录已过期'],
     [{ customerMessage: 'Apple account locked' }, 'locked', '账号已锁定'],
-    [{ failureType: '-5000', customerMessage: '需要验证码' }, 'mfa', '需要验证码'],
+    [{ failureType: '-1006', customerMessage: '需要验证码' }, 'mfa', '需要验证码'],
     [{ customerMessage: 'This Apple ID is not valid for use in the US store' }, 'region', '区域不符'],
   ]
   const texts = cases.map(([input, kind, title]) => {

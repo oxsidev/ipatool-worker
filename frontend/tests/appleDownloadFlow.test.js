@@ -1,12 +1,24 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { registerHooks } from 'node:module'
 import { setXmlParser } from '../utils/plist.js'
 
-// ipaPipeline.js reaches for browser globals at module scope only inside
-// functions, but the CDN/WASM/upload stages need them to exist, so they are
-// stubbed before the import. The pipeline stops right after the download URL
-// is known in every test below: the point is which Apple calls were made.
+// Keep the real pipeline and proxy requests, with a stub for the WASM patcher.
 const CDN_BYTES = new Uint8Array([1, 2, 3, 4])
+
+const wasmStub = 'data:text/javascript,' + encodeURIComponent(`
+  export default async function init() {}
+  export function applyPatch(bytes) { return bytes }
+  export function inspect() { return { bundle_id: 'test.app', bundle_short_version: '1.0' } }
+`)
+registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier === 'https://example.test/wasm/ipa_wasm.js') {
+      return { shortCircuit: true, url: wasmStub }
+    }
+    return next(specifier, context)
+  },
+})
 
 globalThis.window = {
   location: { origin: 'https://example.test' },
@@ -110,9 +122,9 @@ const MFA_CHALLENGE = `<plist version="1.0"><dict>
 <key>customerMessage</key><string>Enter the verification code sent to your devices.</string>
 </dict></plist>`
 
-const REQUIREMENT = `<plist version="1.0"><dict>
-<key>failureType</key><string>2059</string>
-<key>customerMessage</key><string>This app requires a price confirmation before purchase.</string>
+const REQUIREMENT = `<plist version="1.0"><dict><key>dialog</key><dict>
+<key>explanation</key><string>This app requires a price confirmation before purchase.</string>
+</dict>
 </dict></plist>`
 
 /**
@@ -130,6 +142,11 @@ function stubApple(t, plan) {
         headers: { 'content-length': String(CDN_BYTES.byteLength) },
       })
     }
+    if (url === '/r2/upload-init') {
+      return Response.json({ assetId: 'asset', key: 'key', uploadId: 'upload', partSize: CDN_BYTES.length, partCount: 1 })
+    }
+    if (url === '/r2/upload-part/upload/1') return Response.json({ etag: 'etag' })
+    if (url === '/r2/upload-complete') return Response.json({ size: CDN_BYTES.length })
     const payload = JSON.parse(init.body)
     const body = payload.body ? Buffer.from(payload.body, 'base64').toString() : ''
     const answer = plan({ payload, body, calls })
@@ -184,9 +201,6 @@ test('an already purchased app with a live session never signs in or buys', asyn
     onStage,
     onAuthUpdated: async (auth) => authUpdates.push(auth),
     onAuthRequired: () => assert.fail('no verification code should be needed'),
-  }).catch((err) => {
-    // The pipeline stops in the CDN stage; the Apple calls are what matters.
-    assert.notEqual(err.stage, 'authorize')
   })
 
   const kinds = calls.map((call) => call.kind)
@@ -200,7 +214,7 @@ test('a live session answering "not purchased" goes straight to the licence, the
   const calls = stubApple(t, ({ payload, body }) => {
     const kind = kindOf(payload.url, body)
     if (kind === 'download') return { kind, plist: calls.some((c) => c.kind === 'buy') ? DOWNLOAD_OK : NOT_PURCHASED }
-    return { kind, plist: LICENSE_OK }
+    return { kind, plist: '<plist version="1.0"><dict><key>status</key><integer>0</integer></dict></plist>' }
   })
 
   await runPipeline({
@@ -209,7 +223,7 @@ test('a live session answering "not purchased" goes straight to the licence, the
     appIdentifier: '414478124',
     savedAuth: { dsPersonId: '1234567', passwordToken: 'token-saved', region: 'CN' },
     onStage,
-  }).catch((err) => assert.notEqual(err.stage, 'authorize'))
+  })
 
   // download (not purchased) → buyProduct once → download again. No sign-in.
   assert.deepEqual(calls.map((call) => call.kind), ['download', 'buy', 'download'])
@@ -244,7 +258,7 @@ test('a download that needs a first login pauses for the code and resumes', asyn
       prompts.push(info)
       return '123456'
     },
-  }).catch((err) => assert.notEqual(err.stage, 'authorize'))
+  })
 
   assert.equal(prompts.length, 1)
   assert.equal(prompts[0].reason, 'login')
@@ -262,9 +276,11 @@ test('a challenge is only answered once: a second one fails instead of prompting
     if (kind === 'bag') return { kind, plist: BAG }
     if (kind === 'auth-password') return { kind, plist: MFA_CHALLENGE }
     if (kind === 'auth-code') return { kind, plist: AUTH_OK }
-    // The session is accepted by the sign-in but Apple still refuses the
-    // download, so the flow would want a second challenge.
-    return { kind, plist: `<plist version="1.0"><dict><key>failureType</key><string>2042</string></dict></plist>` }
+    if (!calls.some((call) => call.kind === 'download')) {
+      return { kind, plist: '<plist><dict><key>failureType</key><integer>2042</integer></dict></plist>' }
+    }
+    return { kind, plist: kind === 'buy' ? MFA_CHALLENGE : NOT_PURCHASED }
+
   })
 
   const stages = []
@@ -287,9 +303,9 @@ test('a challenge is only answered once: a second one fails instead of prompting
       return true
     },
   )
-  // One prompt for the whole run, and no purchase was attempted.
+  // One prompt for the whole run, and the challenged purchase was submitted once.
   assert.equal(prompts.length, 1)
-  assert.equal(calls.filter((call) => call.kind === 'buy').length, 0)
+  assert.equal(calls.filter((call) => call.kind === 'buy').length, 1)
 })
 
 test('cancelling the code step stops the download without buying anything', async (t) => {
@@ -308,7 +324,6 @@ test('cancelling the code step stops the download without buying anything', asyn
       onAuthRequired: async () => '',
     }),
     (err) => {
-      assert.equal(err.needsMfa, true)
       assert.equal(err.cancelled, true)
       return true
     },
@@ -342,7 +357,7 @@ test('an unpurchased app gets its licence once and then downloads', async (t) =>
     appIdentifier: '414478124',
     savedAuth: null,
     onStage,
-  }).catch((err) => assert.notEqual(err.stage, 'authorize'))
+  })
 
   assert.equal(refreshed, true)
   // No stored token: one sign-in, one download, one licence, one replay. The
@@ -354,40 +369,68 @@ test('an unpurchased app gets its licence once and then downloads', async (t) =>
   assert.match(buy.body, /<key>pricingParameters<\/key><string>STDQ<\/string>/)
 })
 
-test('a licence answer that needs verification opens the code step, then buys exactly once more', async (t) => {
-  let buys = 0
-  const calls = stubApple(t, ({ payload, body }) => {
-    const kind = kindOf(payload.url, body)
-    if (kind === 'bag') return { kind, plist: BAG }
-    if (kind === 'auth-password') return { kind, plist: AUTH_OK }
-    if (kind === 'auth-code') return { kind, plist: AUTH_OK }
-    if (kind === 'buy') {
-      buys += 1
-      // First purchase attempt asks for a code, the replay after the code works.
-      return { kind, plist: buys === 1 && !calls.some((c) => c.kind === 'buy') ? MFA_CHALLENGE : LICENSE_OK }
-    }
-    return { kind, plist: calls.some((call) => call.kind === 'buy') ? DOWNLOAD_OK : NOT_PURCHASED }
-  })
-
-  // Apple answers the first buyProduct with a challenge; the pipeline keeps it
-  // as a login step rather than a purchase failure.
-  await assert.rejects(
-    runPipeline({
+for (const endpoint of ['buy', 'download']) {
+  test(`${endpoint} MFA prompts once and replays with the refreshed session`, async (t) => {
+    const calls = stubApple(t, ({ payload, body, calls }) => {
+      const kind = kindOf(payload.url, body)
+      if (kind === 'bag') return { kind, plist: BAG }
+      if (kind === 'auth-code') return { kind, plist: AUTH_OK }
+      const repeated = calls.some((call) => call.kind === kind)
+      if (kind === endpoint && repeated) assert.equal(payload.headers['X-Token'], 'token-new')
+      if (kind === endpoint && !repeated) {
+        const plist = endpoint === 'buy'
+          ? '<plist version="1.0"><dict><key>dialog</key><dict><key>verificationRequired</key><true/></dict></dict></plist>'
+          : MFA_CHALLENGE
+        return { kind, plist }
+      }
+      if (kind === 'buy') return { kind, plist: LICENSE_OK }
+      return { kind, plist: endpoint === 'buy' && !repeated ? NOT_PURCHASED : DOWNLOAD_OK }
+    })
+    let prompts = 0
+    const saved = []
+    const result = await runPipeline({
       email: 'user@example.com',
-      applePassword: 'secret',
+      applePassword: 'synthetic',
       appIdentifier: '414478124',
-      savedAuth: { dsPersonId: '1', passwordToken: 't', region: 'CN' },
-      onStage,
-    }),
-    (err) => {
-      assert.equal(err.needsMfa, true)
-      assert.match(err.message, /验证/)
-      return true
-    },
-  )
-  assert.equal(buys, 1)
-  assert.equal(calls.filter((call) => call.kind === 'download').length, 1)
-})
+      savedAuth: { dsPersonId: '1', passwordToken: 'stale', region: 'CN' },
+      onAuthRequired: async ({ step }) => {
+        assert.equal(step, 'code')
+        prompts += 1
+        return '000001'
+      },
+      onAuthUpdated: (session) => saved.push(session),
+    })
+    assert.equal(result.assetId, 'asset')
+    assert.equal(prompts, 1)
+    assert.equal(saved[0].passwordToken, 'token-new')
+    assert.equal(calls.filter((call) => call.kind === endpoint).length, 2)
+    assert.equal(calls.filter((call) => call.kind === 'auth-code').length, 1)
+  })
+}
+
+for (const cancel of [false, true]) {
+  test(`rejected purchase code ${cancel ? 'can be cancelled' : 'stops after three attempts'}`, async (t) => {
+    const calls = stubApple(t, ({ payload, body }) => {
+      const kind = kindOf(payload.url, body)
+      return { kind, plist: { bag: BAG, download: NOT_PURCHASED }[kind] || MFA_CHALLENGE }
+    })
+    const prompts = []
+    await assert.rejects(runPipeline({
+      email: 'user@example.com',
+      applePassword: 'synthetic',
+      appIdentifier: '414478124',
+      savedAuth: { dsPersonId: '1', passwordToken: 'stale', region: 'CN' },
+      onAuthRequired: async ({ attempts, error }) => {
+        prompts.push(attempts)
+        if (attempts) assert.match(error, /不正确/)
+        return cancel && attempts ? '' : '000001'
+      },
+      onAuthUpdated: () => assert.fail('a rejected code cannot update the session'),
+    }), cancel ? { cancelled: true } : /连续输错 3 次/)
+    assert.deepEqual(prompts, cancel ? [0, 1] : [0, 1, 2])
+    assert.equal(calls.filter((call) => call.kind === 'buy').length, 1)
+  })
+}
 
 // ---------------------------------------------------------------------------
 // 9. Purchase failures, confirmation requirements and region mismatches never
@@ -428,8 +471,8 @@ test('a purchase that needs confirmation is reported once and never repeated', a
     (err) => {
       // Not swallowed as a licence/mfa problem: the user sees Apple's reason
       // plus the next step, and no loops.
-      assert.equal(err.pipeline === undefined || true, true)
-      assert.doesNotMatch(err.message, /正在尝试免费获取/)
+      assert.match(err.message, /price confirmation/)
+      assert.match(err.message, /App Store/)
       return true
     },
   )
@@ -471,10 +514,10 @@ test('a dead stored session re-signs in once and replays the request once', asyn
   const calls = stubApple(t, ({ payload, body }) => {
     const kind = kindOf(payload.url, body)
     if (kind === 'bag') return { kind, plist: BAG }
-    if (kind === 'auth-password') return { kind, plist: AUTH_OK }
+    if (kind === 'auth-password') return { kind, plist: MFA_CHALLENGE }
+    if (kind === 'auth-code') return { kind, plist: AUTH_OK }
     if (kind === 'download' && firstDownload) {
       firstDownload = false
-      // The stored token is dead; this is the probe, not a session recovery.
       return { kind, plist: `<plist version="1.0"><dict><key>failureType</key><string>2042</string></dict></plist>` }
     }
     return { kind, plist: DOWNLOAD_OK }
@@ -483,18 +526,51 @@ test('a dead stored session re-signs in once and replays the request once', asyn
   const authUpdates = []
   await runPipeline({
     email: 'user@example.com',
-    applePassword: 'secret',
     appIdentifier: '414478124',
     savedAuth: { dsPersonId: '1', passwordToken: 'dead', region: 'CN' },
     onStage,
+    onAuthRequired: ({ step, reason }) => {
+      assert.equal(reason, 'recover')
+      return step === 'credentials' ? 'synthetic' : '000001'
+    },
     onAuthUpdated: async (auth) => authUpdates.push(auth),
-  }).catch((err) => assert.notEqual(err.stage, 'authorize'))
+  })
 
-  // Token probe (2042 → dead) → one sign-in → one download. The probe's own
-  // 2042 is not replayed: it is what selected the sign-in.
+  assert.equal(calls.filter((call) => call.kind === 'auth-code').length, 1)
   assert.equal(calls.filter((call) => call.kind === 'auth-password').length, 1)
   assert.equal(calls.filter((call) => call.kind === 'download').length, 2)
   // The refreshed token is handed back for saving.
   assert.equal(authUpdates.length, 1)
   assert.equal(authUpdates[0].passwordToken, 'token-new')
+})
+
+test('known paid apps require a store purchase before automatic download', async (t) => {
+  const calls = stubApple(t, ({ payload, body }) => ({
+    kind: kindOf(payload.url, body), plist: NOT_PURCHASED,
+  }))
+  await assert.rejects(runPipeline({
+    email: 'user@example.com',
+    appIdentifier: '414478124',
+    appPrice: 1.99,
+    savedAuth: { dsPersonId: '1', passwordToken: 'stale', region: 'CN' },
+  }), /确认价格并购买/)
+  assert.deepEqual(calls.map(call => call.kind), ['download'])
+})
+
+test('an uncertain purchase result is reported without replaying the POST', async (t) => {
+  let buys = 0
+  stubApple(t, ({ payload, body }) => {
+    const kind = kindOf(payload.url, body)
+    if (kind === 'buy') {
+      buys += 1
+      throw new TypeError('mock connection dropped')
+    }
+    return { kind, plist: NOT_PURCHASED }
+  })
+  await assert.rejects(runPipeline({
+    email: 'user@example.com',
+    appIdentifier: '414478124',
+    savedAuth: { dsPersonId: '1', passwordToken: 'stale', region: 'CN' },
+  }), /核对购买记录/)
+  assert.equal(buys, 1)
 })

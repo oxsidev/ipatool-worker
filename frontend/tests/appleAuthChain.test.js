@@ -253,7 +253,7 @@ test('a wrong password is reported as credentials, never as a code prompt', asyn
   // The first sign-in is replayed once: Apple returns -5000 for a correct
   // password on the very first attempt.
   assert.equal(calls.filter((c) => c.method === 'POST').length, 2)
-  assert.equal(result.needsMfa, undefined)
+  assert.equal(result.needsMfa, false)
   assert.match(result.customerMessage, /密码不正确/)
   assert.doesNotMatch(result.customerMessage, /验证码/)
 })
