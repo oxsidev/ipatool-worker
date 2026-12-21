@@ -4,6 +4,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 // `cloudflare:sockets` module; these routes do not exercise it.
 vi.mock('cloudflare:sockets', () => ({ connect: vi.fn() }))
 
+vi.mock('../src/sap/setup', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/sap/setup')>(),
+  signForSession: vi.fn(async () => new Uint8Array([1, 2, 3])),
+}))
+
 import { handleAppleProxy } from '../src/apple'
 import { handleUploadComplete, handleUploadInit } from '../src/r2'
 import { parseLinkSegment, verifyLink } from '../src/links'
@@ -53,6 +58,21 @@ afterEach(() => {
 })
 
 describe('/apple/proxy redirects', () => {
+  it('returns signed login redirects to the client for endpoint normalization', async () => {
+    const location = 'https://auth.itunes.apple.com/auth/v1/native/fast'
+    const fetchMock = vi.fn(async () => new Response(null, { status: 301, headers: { location } }))
+    vi.stubGlobal('fetch', fetchMock)
+    const url = 'https://p71-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/'
+    const res = await handleAppleProxy(
+      proxyRequest({ url, method: 'POST', body: btoa('<plist/>'), sapSignature: true }),
+      makeEnv(),
+      SID
+    )
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledWith(url, expect.objectContaining({ method: 'POST', redirect: 'manual' }))
+    expect(await res.json()).toMatchObject({ status: 301, headers: { location }, finalUrl: url })
+  })
+
   it('follows a same-method redirect to an allow-listed Apple host', async () => {
     const seen: { url: string; method?: string }[] = []
     vi.stubGlobal(

@@ -198,14 +198,9 @@ export async function handleAppleProxy(req: Request, env: Env, sessionId?: strin
     )
   }
 
-  // For HEAD/GET requests to CDN, follow redirects automatically.
-  // POST/PUT cannot: fetch would either drop the body or change the method, and
-  // Apple's sign-in redirects must be replayed as the same signed POST. Those
-  // are followed below by hand, with the signature recomputed per hop.
+  // The login client resolves, validates and normalizes signed POST redirects.
+  // Other Store POSTs still follow Apple pod redirects here.
   const redirectMode = (method === 'GET' || method === 'HEAD') ? 'follow' : 'manual'
-  // Apple answers the bare `/auth/v1/native/fast` path with a 301 that carries
-  // no Location at all; the slashed form answers normally. Following that empty
-  // redirect is what made every login end in a redirect error.
   const MAX_REDIRECTS = 4
 
   const controller = new AbortController()
@@ -221,14 +216,17 @@ export async function handleAppleProxy(req: Request, env: Env, sessionId?: strin
       redirect: redirectMode,
       signal: controller.signal,
     })
-    for (let hop = 0; hop < MAX_REDIRECTS; hop++) {
+    for (let hop = 0; !body.sapSignature && hop < MAX_REDIRECTS; hop++) {
       const location = upstream.headers.get('location')
       if (upstream.status < 300 || upstream.status >= 400 || redirectMode === 'follow' || !location) break
-      const next = isHttpsAppleUrl(new URL(location, finalUrl).toString(), allowlist)
+      let next: URL | null
+      try {
+        next = isHttpsAppleUrl(new URL(location, finalUrl).toString(), allowlist)
+      } catch {
+        break
+      }
       if (!next) break
       await upstream.body?.cancel()
-      // The signature covers the body, which is unchanged by a redirect, so the
-      // same header stays valid for every hop.
       finalUrl = next.toString()
       upstream = await fetch(finalUrl, {
         method,
