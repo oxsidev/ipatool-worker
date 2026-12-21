@@ -288,7 +288,7 @@
 
               <!-- 错误面板：失败后原地重试，不是死胡同 -->
               <div
-                v-if="downloadError && !purchaseRequired"
+                v-if="downloadError"
                 class="status-panel status-panel--danger"
               >
                 <div class="status-panel__title">
@@ -378,7 +378,7 @@ import RetryNote from './RetryNote.vue'
 import { useConnectivity } from '../composables/useConnectivity.js'
 import { OFFLINE_ERROR } from '../utils/connectivity.js'
 import { hydrate, writeDraft } from '../utils/formDraft.js'
-import { appendLog } from '../utils/pipelineStages.js'
+import { appendLog, STAGE_LABELS } from '../utils/pipelineStages.js'
 import {
   bindAccountRegion,
   readDefaultAccount,
@@ -805,7 +805,7 @@ function rememberOutcome(state) {
   }
 }
 
-function recordDownload(resultCode, version) {
+function recordDownload(resultCode, version, failure) {
   const app = selectedApp.value
   if (!app?.trackName) return
   try {
@@ -814,6 +814,7 @@ function recordDownload(resultCode, version) {
       version: version || app.version || '',
       accountRegion: currentRegion.value,
       result: resultCode,
+      ...failure,
     }, localStorage)
   } catch {
     historyPhase.value = 'error'
@@ -900,6 +901,7 @@ async function startDownload() {
   const login = startLogin()
   let historyResult = 'failed'
   let historyVersion = ''
+  let historyFailure
 
   try {
     const email = selectedAccount.value
@@ -967,7 +969,7 @@ async function startDownload() {
       showProgress.value = false
       downloadError.value = '已取消 Apple 登录'
       historyResult = 'cancelled'
-    } else if (['authorize', 'download-url'].includes(e.stage) && appleAvailability(e.appleResult) === 'unavailable') {
+    } else if (['authorize', 'purchase', 'download-url'].includes(e.stage) && appleAvailability(e.appleResult) === 'unavailable') {
       downloadErrorStage.value = e.stageLabel || ''
       downloadError.value = availabilityHint(currentRegion.value || '未识别')
       progressStage.value = `${downloadErrorStage.value || '下载'}失败`
@@ -980,7 +982,7 @@ async function startDownload() {
       historyResult = view.state === 'not-purchased' || view.state === 'session-expired' || view.state === 'unknown'
         ? view.state
         : 'failed'
-      downloadError.value = view.state === 'unknown' ? e.message : ''
+      downloadError.value = e.message
       downloadErrorStage.value = ''
       progressStage.value = `${e.stageLabel || '下载'}失败`
     } else if (e.stage === 'authorize' || e.appleResult?.needsMfa || e.appleResult?.loginFailure === 'mfa') {
@@ -1003,9 +1005,19 @@ async function startDownload() {
       // the error panel agree on where it stopped.
       progressStage.value = `${downloadErrorStage.value || '下载'}失败`
     }
+    const stage = e.stage || 'authorize'
+    downloadErrorStage.value = STAGE_LABELS[stage]
+    const code = String(e.appleResult?.failureType ?? e.appleResult?.metrics?.messageCode ?? '')
+    const statusCode = e.appleResult?.httpStatus ?? e.status ?? e.cause?.status
+    const details = [
+      /^-?\d+$/.test(code) ? `Apple failureType ${code}` : '',
+      statusCode >= 400 && !downloadError.value.includes(`HTTP ${statusCode}`) ? `HTTP ${statusCode}` : '',
+    ].filter(Boolean).join('，')
+    if (details) downloadError.value += `（${details}）`
+    historyFailure = { stage, reason: downloadError.value }
   } finally {
     resetAuthStep()
-    recordDownload(historyResult, historyVersion)
+    recordDownload(historyResult, historyVersion, historyFailure)
     downloading.value = false
     if (authWaiter) {
       // The download ended while the code step was open: stop waiting instead

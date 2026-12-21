@@ -16,7 +16,8 @@ export const STAGES = {
 }
 
 export const STAGE_LABELS = {
-  authorize: '授权',
+  authorize: 'Apple 登录与授权',
+  purchase: '获取 App Store 许可',
   'download-url': '获取下载地址',
   'cdn-fetch': '拉取 CDN',
   patch: '处理 IPA',
