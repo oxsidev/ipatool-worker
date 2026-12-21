@@ -148,14 +148,20 @@
             class="add-account-form"
           >
             <MobileInput
+              ref="emailInput"
               v-model="addForm.email"
+              autocomplete="username"
+              @keyup.enter="onAddAccount()"
               type="email"
               label="Apple ID"
               placeholder="example@icloud.com"
               :disabled="addForm.verifying || codeStep"
             />
             <MobileInput
+              ref="passwordInput"
               v-model="addForm.password"
+              autocomplete="current-password"
+              @keyup.enter="onAddAccount()"
               type="password"
               label="Apple ID 密码"
               placeholder="请输入 Apple ID 密码"
@@ -197,9 +203,8 @@
               <MobileButton
                 type="primary"
                 size="small"
-                :disabled="!addForm.email || !addForm.password || addForm.verifying"
                 :loading="addForm.verifying"
-                @click="onAddAccount"
+                @click="onAddAccount()"
               >
                 {{ addForm.verifying ? '登录中…' : '下一步' }}
               </MobileButton>
@@ -223,7 +228,7 @@
               :tone="addForm.retryable ? 'warning' : 'error'"
               :retryable="addForm.retryable"
               :retrying="addForm.verifying"
-              @retry="onAddAccount"
+              @retry="onAddAccount()"
             />
           </div>
           <p v-if="addForm.success" class="add-account-form__success" role="status">
@@ -363,6 +368,7 @@ import {
   isUnlocked,
 } from '../utils/credentials.js'
 import { readSettingsLoginDiagnostic, writeSettingsLoginDiagnostic } from '../utils/settingsLoginDiagnostic.js'
+import { runWithDeadline } from '../utils/requestReliability.js'
 import { Store } from '../utils/appleApi.js'
 import {
   LOGIN_STEPS,
@@ -400,10 +406,13 @@ const offline = computed(() => !online.value)
 const accountRegions = ref({})
 const { defaultEmail, defaultFeedback, setDefault: onSetDefault } = props.accountSelection
 const deletingEmail = ref('')
+const emailInput = ref(null)
+const passwordInput = ref(null)
+const activeLogin = ref(null)
 const addForm = reactive({
   email: savedDraft.email,
   password: '',
-  verifying: false,
+  get verifying() { return activeLogin.value !== null },
   error: '',
   retryable: false,
   success: ''
@@ -497,7 +506,6 @@ function resetAddForm() {
   showAddForm.value = false
   addForm.email = ''
   addForm.password = ''
-  addForm.verifying = false
   addForm.error = ''
   addForm.retryable = false
   addForm.success = ''
@@ -512,12 +520,12 @@ function onCancelAdd() {
 }
 
 let loginStore
-let activeLogin
 
 function onCancelCode() {
   const phase = codeStep.value ? '验证码步骤' : '密码步骤'
   const diagnostic = `Apple ${phase}已取消（HTTP —，Apple —，cancelled）`
   rememberLoginDiagnostic(diagnostic)
+  activeLogin.value = null
   abortLogin()
   loginStore = undefined
   addForm.password = ''
@@ -532,29 +540,36 @@ function onCodeSubmit(code) {
 }
 
 async function onAddAccount(code = '') {
-  if (addForm.verifying) return
-  if (!codeStep.value && (!addForm.email.trim() || !addForm.password)) {
-    addForm.error = 'Apple 密码步骤：请输入 Apple ID 和密码（HTTP —，Apple —，validation）'
-    rememberLoginDiagnostic(addForm.error)
-    addForm.retryable = false
-    return
-  }
-  if (offline.value) {
-    addForm.error = `Apple ${codeStep.value ? '验证码步骤' : '密码步骤'}：${OFFLINE_ERROR}（HTTP —，Apple —，network）`
-    rememberLoginDiagnostic(addForm.error)
-    addForm.retryable = true
-    return
-  }
-  const login = startLogin()
-  activeLogin = login
-  const state = loginState.value
-  addForm.error = ''
-  addForm.retryable = false
-  addForm.success = ''
-  addForm.verifying = true
+  if (activeLogin.value) return
+  const attempt = Symbol()
+  activeLogin.value = attempt
+  let login
   const phase = codeStep.value ? '验证码步骤' : '密码步骤'
 
   try {
+    addForm.error = ''
+    addForm.retryable = false
+    addForm.success = ''
+    const state = loginState.value
+    if (!codeStep.value) {
+      // Autofill and direct DOM fills can update the controls without firing input.
+      addForm.email = emailInput.value?.readValue() ?? addForm.email
+      const password = passwordInput.value?.readValue() ?? addForm.password
+      if (!addForm.email.trim() || !password.trim()) {
+        addForm.error = 'Apple 密码步骤：请输入 Apple ID 和密码（HTTP —，Apple —，validation）'
+        rememberLoginDiagnostic(addForm.error)
+        return
+      }
+      addForm.password = password
+    }
+    if (offline.value) {
+      addForm.error = `Apple ${phase}：${OFFLINE_ERROR}（HTTP —，Apple —，network）`
+      rememberLoginDiagnostic(addForm.error)
+      addForm.retryable = true
+      return
+    }
+
+    login = startLogin()
     if (!codeStep.value) loginStore = new Store()
     const next = await submitLogin({ ...state, email: codeStep.value ? state.email : addForm.email.trim() }, {
       store: loginStore,
@@ -581,19 +596,21 @@ async function onAddAccount(code = '') {
       headerRegion: result.region,
     })
     try {
-      await saveAppleAccount({
+      await runWithDeadline(signal => saveAppleAccount({
         email: next.email,
         password: addForm.password,
         dsPersonId: result.dsPersonId,
         passwordToken: result.passwordToken,
         region: identified.region || result.region || '',
-      }, { signal: login.signal })
-    } catch {
+      }, { signal }), 10_000, login.signal)
+    } catch (error) {
       login.signal.throwIfAborted()
       // Apple accepted the login but the browser refused to store it; saying
       // "added" here would promise an account that will not be there later.
       loginState.value = restartLogin(next)
-      addForm.error = 'Apple 本地保存步骤失败：账号验证成功，但无法确认本地保存，请重试（HTTP —，Apple —，storage）'
+      addForm.error = error?.code === 'timeout'
+        ? 'Apple 本地保存步骤失败：账号验证成功，但本地保存超时（HTTP —，Apple —，timeout）'
+        : 'Apple 本地保存步骤失败：账号验证成功，但无法确认本地保存，请重试（HTTP —，Apple —，storage）'
       rememberLoginDiagnostic(addForm.error)
       addForm.retryable = false
       return
@@ -603,25 +620,24 @@ async function onAddAccount(code = '') {
     rememberLoginDiagnostic('')
     addForm.success = '账号已添加'
     Toast.success('Apple 账号已添加')
-    await refreshRestoredAccounts().catch(() => {
-      accountReadError.value = '账号已添加，但无法刷新账号列表，请重新打开设置'
+    void runWithDeadline(() => accountManager.refreshAccounts(), 10_000).catch(error => {
+      accountReadError.value = error?.code === 'timeout'
+        ? '账号已添加，但本地列表刷新超时（timeout），请重新打开设置'
+        : '账号已添加，但无法刷新本地账号列表（storage），请重新打开设置'
     })
   } catch {
-    if (login.signal.aborted) return
+    if (login?.signal.aborted) return
     addForm.error = `Apple ${phase}失败：无法完成登录（HTTP —，Apple —，unknown）`
     rememberLoginDiagnostic(addForm.error)
     addForm.retryable = false
     loginState.value = restartLogin(loginState.value)
   } finally {
-    if (activeLogin === login) {
-      activeLogin = undefined
-      addForm.verifying = false
-    }
+    if (activeLogin.value === attempt) activeLogin.value = null
   }
 }
 
 function cancelActiveLogin() {
-  if ((addForm.verifying && activeLogin?.signal.aborted === false) || codeStep.value) onCancelCode()
+  if (addForm.verifying || codeStep.value) onCancelCode()
 }
 
 onDeactivated(cancelActiveLogin)

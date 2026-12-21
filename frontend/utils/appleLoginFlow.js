@@ -33,7 +33,9 @@ export const LOGIN_STEPS = {
 }
 
 export function normalizeCode(value) {
-  return String(value || '').replace(/\s+/g, '')
+  return typeof value === 'string' || typeof value === 'number'
+    ? String(value).replace(/\s+/g, '')
+    : ''
 }
 
 export function isCompleteCode(value) {
@@ -79,7 +81,7 @@ export function codeStep(state, error) {
 function failureStep(state, result, phase) {
   const detail = describeLoginFailure(result)
   const marker = appleDiagnostic(result)
-  const diagnostic = `Apple ${phase}失败：${loginFailureText(result)}（${marker}）`
+  const diagnostic = `Apple ${phase}失败：${result?.loginDiagnostic || loginFailureText(result)}（${marker}）`
   const message = result?.loginDiagnostic || [result?.fallback, loginFailureText(result)].filter(Boolean).join('，')
   return finished(state, {
     step: LOGIN_STEPS.failed,
@@ -87,7 +89,7 @@ function failureStep(state, result, phase) {
     state: detail.kind,
     error: `Apple ${phase}失败：${message}（${marker}）`,
     diagnostic,
-    retryable: ['temporary', 'rate-limit'].includes(detail.kind) || Boolean(result?.network),
+    retryable: ['temporary', 'rate-limit', 'timeout'].includes(detail.kind) || Boolean(result?.network),
     detail,
   })
 }
@@ -109,14 +111,14 @@ function expiredChallenge(state, result) {
  * Settings / add-account entry point. Submits whatever the current step needs:
  * credentials from a clean step, the code while the challenge is open.
  */
-export async function submitLogin(state, { store = new Store(), password, code = '', signal, onRetry, sleep, now } = {}) {
+export async function submitLogin(state, { store, password, code = '', signal, onRetry, sleep, now } = {}) {
   if (state.submitting) return state
   let next = { ...state, submitting: true, error: '', retryable: false, detail: null, diagnostic: '' }
   const inCodeStep = state.step === LOGIN_STEPS.code && state.challengeActive
   const currentCode = inCodeStep ? normalizeCode(code) : ''
 
   if (inCodeStep && !isCompleteCode(currentCode)) {
-    return finished(next, { error: '请输入受信任设备上收到的 6 位验证码', retryable: false })
+    return finished(next, { error: 'Apple 验证码步骤：请输入受信任设备上收到的 6 位验证码（HTTP —，Apple —，validation）', retryable: false })
   }
   if (inCodeStep && state.codeAttempts >= MAX_CODE_ATTEMPTS) return expiredChallenge(next)
 
@@ -128,6 +130,7 @@ export async function submitLogin(state, { store = new Store(), password, code =
 
   const phase = inCodeStep ? '验证码步骤' : '密码步骤'
   try {
+    store ??= new Store()
     const attempt = () => store.authenticate(next.email, password, currentCode, { signal })
     const result = inCodeStep ? await attempt() : await retryTransientAppleLogin(attempt, { signal, onRetry, sleep, now })
     signal?.throwIfAborted()

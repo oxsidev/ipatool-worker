@@ -242,6 +242,7 @@ const togglePassword = () => {
 
 // 暴露方法
 defineExpose({
+  readValue: () => inputRef.value?.value,
   focus: () => inputRef.value?.focus(),
   blur: () => inputRef.value?.blur()
 })

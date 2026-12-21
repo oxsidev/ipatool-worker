@@ -44,7 +44,31 @@ export function retryDelay(retryAfter, retry, now = Date.now(), random = Math.ra
   return Math.round(ceiling * (0.5 + random() * 0.5))
 }
 
+// Race the deadline as well as aborting the underlying operation. A body
+// reader or storage operation may never settle after the signal fires.
+export async function runWithDeadline(operation, timeout, signal) {
+  const controller = new AbortController()
+  const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
+  combined.throwIfAborted()
+  let abort
+  const interrupted = new Promise((_, reject) => {
+    abort = () => reject(combined.reason)
+    combined.addEventListener('abort', abort, { once: true })
+  })
+  const timer = setTimeout(() => controller.abort(new RequestError('timeout')), timeout)
+  try {
+    return await Promise.race([Promise.resolve().then(() => {
+      combined.throwIfAborted()
+      return operation(combined)
+    }), interrupted])
+  } finally {
+    clearTimeout(timer)
+    combined.removeEventListener('abort', abort)
+  }
+}
+
 export async function reliableRequest(operation, {
+  signal,
   replaySafe = false,
   attemptTimeout = ATTEMPT_TIMEOUT,
   onRetry = () => {},
@@ -53,27 +77,23 @@ export async function reliableRequest(operation, {
 } = {}) {
   const deadline = now() + (replaySafe ? TOTAL_TIMEOUT : attemptTimeout)
   for (let attempt = 1; ; attempt++) {
-    const controller = new AbortController()
     const remaining = deadline - now()
     if (remaining <= 0) throw new RequestError('timeout')
-    const timer = setTimeout(() => controller.abort(), Math.min(remaining, attemptTimeout))
     let error
     try {
-      const result = await operation(controller.signal)
+      const result = await runWithDeadline(operation, Math.min(remaining, attemptTimeout), signal)
       // The Worker answered: the link is up, whatever navigator.onLine says.
       markRequestSucceeded()
       return result
     } catch (cause) {
-      error = controller.signal.aborted ? new RequestError('timeout')
-        : cause instanceof RequestError ? cause
-          : new RequestError(cause instanceof TypeError ? 'network' : 'unknown')
-    } finally {
-      clearTimeout(timer)
+      signal?.throwIfAborted()
+      error = cause instanceof RequestError ? cause
+        : new RequestError(cause instanceof TypeError ? 'network' : 'unknown')
     }
     if (!replaySafe || attempt >= 3 || !['rate_limit', 'timeout'].includes(error.code)) throw error
     const delay = retryDelay(error.retryAfter, attempt)
     if (delay === null || now() + delay >= deadline) throw error
     onRetry(attempt, delay)
-    await sleep(delay)
+    await runWithDeadline(() => sleep(delay), deadline - now(), signal)
   }
 }

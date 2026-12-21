@@ -56,3 +56,16 @@ test('Settings can read a retained diagnostic after remount and clear it after s
   writeSettingsLoginDiagnostic('')
   assert.equal(readSettingsLoginDiagnostic(), '')
 })
+
+test('Settings can submit credentials even when autofill emitted no input event', async () => {
+  const { template, scriptSetup } = await readComponent('SettingsShell')
+  const button = template.content.match(/<MobileButton[^>]+@click="onAddAccount\(\)"[^>]*>/)?.[0]
+  assert.ok(button, 'the credential click must call the handler without forwarding the event')
+  assert.match(button, /:loading="addForm.verifying"/)
+  assert.doesNotMatch(button, /:disabled/)
+  assert.match(scriptSetup.content, /emailInput\.value\?\.readValue\(\)/)
+  assert.match(scriptSetup.content, /passwordInput\.value\?\.readValue\(\)/)
+  assert.match(scriptSetup.content, /!password\.trim\(\)/)
+  const input = await readComponent('MobileInput')
+  assert.match(input.scriptSetup.content, /readValue: \(\) => inputRef\.value\?\.value/)
+})

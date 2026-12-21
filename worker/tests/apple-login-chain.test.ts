@@ -9,6 +9,7 @@ vi.mock('../src/sap/setup', async (importOriginal) => ({
   signForSession: vi.fn(async () => new Uint8Array([1, 2, 3])),
 }))
 
+import { signForSession } from '../src/sap/setup'
 import { handleAppleProxy } from '../src/apple'
 import { handleUploadComplete, handleUploadInit } from '../src/r2'
 import { parseLinkSegment, verifyLink } from '../src/links'
@@ -53,6 +54,7 @@ function proxyRequest(body: unknown): Request {
 }
 
 afterEach(() => {
+  vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
@@ -71,6 +73,26 @@ describe('/apple/proxy redirects', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(fetchMock).toHaveBeenCalledWith(url, expect.objectContaining({ method: 'POST', redirect: 'manual' }))
     expect(await res.json()).toMatchObject({ status: 301, headers: { location }, finalUrl: url })
+  })
+
+  it('reports a stalled signer as a handshake timeout without forwarding credentials', async () => {
+    vi.useFakeTimers()
+    vi.mocked(signForSession).mockImplementationOnce(() => new Promise(() => {}))
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    const pending = handleAppleProxy(proxyRequest({
+      url: 'https://auth.itunes.apple.com/auth/v1/native/fast/',
+      method: 'POST',
+      body: btoa('<plist/>'),
+      sapSignature: true,
+    }), makeEnv(), SID)
+    await vi.advanceTimersByTimeAsync(65_000)
+    const response = await pending
+    expect(response.status).toBe(502)
+    expect(await response.json()).toMatchObject({
+      error: 'sap unavailable', step: 'handshake', cause: 'timeout',
+    })
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 
   it('follows a same-method redirect to an allow-listed Apple host', async () => {

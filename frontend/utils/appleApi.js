@@ -12,11 +12,12 @@ import { reliableRequest, RequestError, responseError } from './requestReliabili
 import { appleRetryFeedback } from './requestFeedback.js'
 import { headerValue, identifyStoreRegion, regionFromHeaders, STOREFRONT_TO_REGION } from './regionIdentity.js'
 
-async function appleRequest(operation, replaySafe) {
+async function appleRequest(operation, replaySafe, signal) {
   const feedback = appleRetryFeedback()
   try {
     return await reliableRequest(operation, {
       replaySafe,
+      signal,
       attemptTimeout: replaySafe ? undefined : 75_000,
       onRetry: feedback.onRetry,
     })
@@ -107,7 +108,6 @@ function base64ToBytes(b64) {
 // to sign — never a signature computed here.
 async function proxyFetch({ url, method = 'GET', headers = {}, bodyBytes, sapSignature = false, signal: externalSignal, replaySafe }) {
   return appleRequest(async (signal) => {
-    externalSignal?.throwIfAborted()
     const resp = await fetch('/apple/proxy', {
       method: 'POST',
       credentials: 'include',
@@ -119,7 +119,7 @@ async function proxyFetch({ url, method = 'GET', headers = {}, bodyBytes, sapSig
         body: bodyBytes ? bytesToBase64(bodyBytes) : undefined,
         sapSignature: sapSignature || undefined,
       }),
-      signal: externalSignal ? AbortSignal.any([signal, externalSignal]) : signal,
+      signal,
     }).catch((error) => {
       if (error instanceof TypeError) error.network = true
       throw error
@@ -128,8 +128,8 @@ async function proxyFetch({ url, method = 'GET', headers = {}, bodyBytes, sapSig
       const detail = await resp.json().catch(() => null)
       if (detail?.error === 'sap unavailable') {
         const err = new RequestError('upstream', 502)
-        err.message = 'Apple 登录签名失败（' + (detail.step || 'sign') + '）：' + sapHint(detail)
-        err.sap = detail
+        err.message = 'Apple 登录签名失败：' + sapHint(detail)
+        err.sap = { cause: detail.cause }
         err.proxy = true
         throw err
       }
@@ -156,7 +156,7 @@ async function proxyFetch({ url, method = 'GET', headers = {}, bodyBytes, sapSig
       ...result,
       body: decodeProxyBody(json.body, result.status),
     }
-  }, replaySafe ?? (method === 'GET' || method === 'HEAD')).catch((error) => {
+  }, replaySafe ?? (method === 'GET' || method === 'HEAD'), externalSignal).catch((error) => {
     // The retry loop wraps anything that is not a RequestError into a generic
     // `unknown`; a failed proxy request keeps its own classification so the
     // caller can still tell rate limiting from a network drop.
@@ -192,8 +192,8 @@ function utf8(bytes) {
 // `cause` the classifier the Worker attached (`http-403`, `timeout`, ...);
 // both are shown so the next report says which phase and which cause.
 export function sapHint(detail) {
-  const step = detail?.step || ''
-  const cause = detail?.cause || ''
+  const step = ['certificate', 'setup', 'handshake', 'request', 'sign'].includes(detail?.step) ? detail.step : 'sign'
+  const cause = /^(timeout|network|unexpected|oversized|unparsable-response|http-\d{3})$/.test(detail?.cause) ? detail.cause : ''
   const where =
     step === 'certificate'
       ? '获取签名证书失败'
@@ -207,7 +207,7 @@ export function sapHint(detail) {
   else if (cause === 'timeout') reason = '，请求超时'
   else if (cause === 'network') reason = '，无法连接 Apple 签名服务'
   else if (cause === 'unparsable-response') reason = '，Apple 响应无法解析'
-  return `${where}（${step || 'sign'}${cause ? `/${cause}` : ''}）${reason}`
+  return `${where}（${step}${cause ? `/${cause}` : ''}）${reason}`
 }
 
 function generateGuid() {
@@ -506,14 +506,14 @@ export class Store {
         if (signal?.aborted) throw e
         if (!e.sap) {
           annotate(e, hostCategory(), fallbackReason)
-          if (e instanceof RequestError && e.status) {
+          if (e instanceof RequestError && e.status && e.code !== 'timeout') {
             e.loginDiagnostic = loginFailure('RequestError', e.status, '请求失败').customerMessage
               + (e.proxy ? '（站点代理）' : '')
             e.message = e.loginDiagnostic
           }
           throw e
         }
-        return { _state: 'failure', failureType: 'SapSigningError', httpStatus: e.status, sap: true, targetHost: hostCategory(), fallback: fallbackReason }
+        return { _state: 'failure', failureType: 'SapSigningError', httpStatus: e.status, sap: e.sap, loginDiagnostic: e.message, targetHost: hostCategory(), fallback: fallbackReason }
       }
 
       this._observePod(r.headers, r.finalUrl || url)

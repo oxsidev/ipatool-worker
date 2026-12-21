@@ -37,3 +37,11 @@
 4. 如果再次失败，记录发生时间、完整提示、阶段、HTTP 状态、Apple 错误码、类别及主机类别。刷新后核对上次登录摘要，账号或凭据不需要出现在截图中
 
 分支为 `feat/settings-login-failure`。本次工作未合并 main，未部署
+
+## 补充：点击无任何反应（16:19 SGT）
+
+- 模板原先 @click="onAddAccount" 会把 MouseEvent 当作 code 参数传入；normalizeCode 原先 String(event) 得到非空字符串。现模板改 onAddAccount()，normalizeCode 只接受字符串/数字。
+- 下一步按钮原先在邮箱或密码为空时 disabled，自动填充未触发 input 时点击无反馈。现按钮始终可点，点击时从输入框 DOM 读回实际值校验，空值显示 validation 分类文案；输入框加 autocomplete 与回车提交。
+- verifying 改由 activeLogin 派生，点击立即进入处理中；重复点击有处理中状态可见。
+- 请求可靠层新增 runWithDeadline：bag、代理、响应体、本地保存、列表刷新均有截止时间，永不 resolve 的 Promise 也会以 timeout 分类返回；Worker SAP 签名加 65 秒截止（不改签名算法）。
+- Codex 额度在补充审计中途耗尽，协调员复核未提交改动并独立重跑：前端 176、Worker 175、类型检查、构建、diff 检查全过后提交。

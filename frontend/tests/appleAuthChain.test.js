@@ -128,7 +128,7 @@ function noDocument(t) {
   globalThis.document = {
     body: { append() {} },
     getElementById: () => null,
-    createElement: () => ({ set textContent(_v) {}, remove() {} }),
+    createElement: () => ({ set textContent(_v) {}, setAttribute() {}, append() {}, remove() {} }),
   }
   t.after(() => { delete globalThis.document })
 }
@@ -646,4 +646,72 @@ test('a site proxy 404 on discovery is surfaced without posting the password', a
   assert.equal(result.step, 'failed')
   assert.match(result.diagnostic, /HTTP 404.*bag 服务.*站点代理/)
   assert.equal(calls.length, 1)
+})
+
+test('password-step clicks ignore event-shaped codes and send the original password', async (t) => {
+  noDocument(t)
+  const calls = stubFetch(t, (_, count) => count === 1 ? proxyReply('') : proxyReply(AUTH_OK))
+  const result = await submitLogin({ ...initialLoginState(), email: 'mock@example.test' }, {
+    password: 'mock-password',
+    code: { type: 'click', toString: () => assert.fail('click event was coerced to a code') },
+  })
+  assert.equal(result.step, 'done')
+  const fields = parsePlist(Buffer.from(calls[1].body, 'base64').toString())
+  assert.equal(fields.attempt, '4')
+  assert.equal(fields.password, 'mock-password')
+})
+
+test('a stuck signed proxy response body surfaces a classified password timeout', { timeout: 1000 }, async (t) => {
+  noDocument(t)
+  const schedule = globalThis.setTimeout
+  t.mock.method(globalThis, 'setTimeout', (callback, delay, ...args) =>
+    schedule(callback, delay > 70_000 ? 5 : delay, ...args))
+  const body = new ReadableStream({})
+  const calls = stubFetch(t, (_, count) => count === 1 ? proxyReply('') : new Response(body))
+  const result = await submitLogin({ ...initialLoginState(), email: 'mock@example.test' }, {
+    password: 'mock-password',
+  })
+  assert.equal(result.step, 'failed')
+  assert.equal(result.submitting, false)
+  assert.match(result.error, /密码步骤.*超时.*timeout.*原生登录主机/)
+  assert.equal(calls.length, 2)
+})
+
+test('SAP handshake timeouts retain their stage and classification in Settings', async (t) => {
+  noDocument(t)
+  const calls = stubFetch(t, (_, count) => count === 1 ? proxyReply('') : Response.json({
+    error: 'sap unavailable', step: 'handshake', cause: 'timeout',
+  }, { status: 502 }))
+  const result = await submitLogin({ ...initialLoginState(), email: 'mock@example.test' }, {
+    password: 'mock-password',
+  })
+  assert.equal(calls.length, 2)
+  assert.equal(result.step, 'failed')
+  assert.match(result.error, /密码步骤.*签名握手.*超时.*HTTP 502.*timeout/)
+  assert.match(result.diagnostic, /handshake\/timeout/)
+})
+
+test('a bag fetch that never settles reports discovery timeout without sending credentials', { timeout: 1000 }, async (t) => {
+  noDocument(t)
+  const schedule = globalThis.setTimeout
+  t.mock.method(globalThis, 'setTimeout', (callback, delay, ...args) =>
+    schedule(callback, delay <= 10_000 ? 5 : delay, ...args))
+  const calls = stubFetch(t, () => new Promise(() => {}))
+  const result = await submitLogin({ ...initialLoginState(), email: 'mock@example.test' }, {
+    password: 'mock-password',
+  })
+  assert.equal(result.step, 'failed')
+  assert.match(result.error, /密码步骤.*超时.*timeout.*bag 服务/)
+  assert.deepEqual(calls.map(call => call.method), ['GET', 'GET', 'GET'])
+})
+
+test('login setup failures use the classified password error path', async (t) => {
+  t.mock.method(globalThis.crypto, 'getRandomValues', () => { throw new Error('test setup error') })
+  const result = await submitLogin({ ...initialLoginState(), email: 'mock@example.test' }, {
+    password: 'mock-password',
+  })
+  assert.equal(result.submitting, false)
+  assert.equal(result.step, 'failed')
+  assert.match(result.error, /密码步骤.*unknown/)
+  assert.doesNotMatch(result.error, /test setup error/)
 })
