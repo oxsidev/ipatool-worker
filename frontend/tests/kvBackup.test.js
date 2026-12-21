@@ -26,16 +26,16 @@ test('KV restore fetches only selected files and an incorrect master password im
   const encrypted = await encryptAccount(account, 'correct test master')
   const { format, version, email, region, updatedAt } = encrypted
   const file = { format, version, email, region, updatedAt }
-  const records = [{ name: 'selected', file }, { name: 'unselected', file }]
+  const records = [{ name: 'US-test-2.json', file }, { name: 'US-test.json', file }]
   const loadFile = async name => {
-    assert.equal(name, 'selected')
+    assert.equal(name, 'US-test-2.json')
     return encrypted
   }
-  const wrong = await previewRestore(records, new Set(['selected']), 'incorrect test master', loadFile)
+  const wrong = await previewRestore(records, new Set(['US-test-2.json']), 'incorrect test master', loadFile)
   assert.equal(wrong.failures.length, 1)
   await importAccounts(wrong.entries, () => assert.fail('unexpected import'))
   assert.deepEqual(wrong.entries, [])
-  const right = await previewRestore(records, new Set(['selected']), 'correct test master', loadFile)
+  const right = await previewRestore(records, new Set(['US-test-2.json']), 'correct test master', loadFile)
   assert.deepEqual(right.entries, [account])
   assert.deepEqual(right.failures, [])
 })

@@ -2,6 +2,7 @@ export interface Env {
   // Bindings
   ASSETS: Fetcher
   R2: R2Bucket
+  ACCOUNT_BACKUP_WRITER?: DurableObjectNamespace
   KV: KVNamespace
 
   // Vars

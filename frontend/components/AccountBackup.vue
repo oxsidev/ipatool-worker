@@ -95,6 +95,7 @@
             <span class="restore-row__text">
               {{ file?.email || email || '旧版账号备份' }}
               <small v-if="file">{{ file.region }} · {{ formatTime(file.updatedAt) }}</small>
+              <small v-if="kv">{{ name }}</small>
               <small v-if="error">读取失败 · {{ error }}</small>
             </span>
             <input

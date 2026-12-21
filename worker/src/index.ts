@@ -1,3 +1,4 @@
+export { AccountBackupWriter } from './account-backups'
 import { accountBackupPath, handleAccountBackups } from './account-backups'
 import { errorResponse } from './errors'
 import { handleWebDav } from './webdav'
@@ -78,7 +79,7 @@ async function route(
   if (path === accountBackupPath || path.startsWith(accountBackupPath + '/')) {
     const session = await requireSession(env, request)
     if (session instanceof Response) return session
-    return handleAccountBackups(request, url, env.KV)
+    return handleAccountBackups(request, url, env)
   }
 
   // Versions lookup (requires session)

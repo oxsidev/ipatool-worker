@@ -1,10 +1,12 @@
 import { accountFilename } from '../../shared/accountBackupNames.js'
 import { methodNotAllowed } from './http'
+import type { Env } from './types'
 import { BodyTooLarge, limitedBody } from './limited-body'
 
 export const accountBackupPath = '/api/account-backups'
 const prefix = 'account-backup:'
-const namePattern = /^[A-Z]{2}-[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,119}-[0-9a-f]{64}\.json$/
+const maxNames = 32
+const namePattern = /^[A-Z]{2}-[a-zA-Z0-9_-](?:[a-zA-Z0-9._-]{0,118}[a-zA-Z0-9_-])?(?:-(?:[2-9]|[12][0-9]|3[0-2]))?\.json$/
 const maxBytes = 16 * 1024
 const pageSize = 100
 const headers = { 'cache-control': 'no-store' }
@@ -43,14 +45,72 @@ function base64Length(value: unknown) {
   }
 }
 
-async function backupName({ email, region }: Metadata) {
-  const identity = new TextEncoder().encode(email)
-  const digest = await crypto.subtle.digest('SHA-256', identity)
-  const suffix = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
-  return `${accountFilename(email, region).slice(0, -5)}-${suffix}.json`
+function candidateKeys({ email, region }: Metadata) {
+  const stem = accountFilename(email, region).slice(0, -5)
+  return Array.from({ length: maxNames }, (_, index) =>
+    prefix + stem + (index === 0 ? '' : `-${index + 1}`) + '.json')
 }
 
-async function writeBackup(request: Request, kv: KVNamespace) {
+export class AccountBackupWriter {
+  private pending = Promise.resolve()
+
+  constructor(private state: DurableObjectState, private env: Env) {}
+
+  async fetch(request: Request): Promise<Response> {
+    const operation = this.pending.then(() => this.mutate(request))
+    this.pending = operation.then(() => {}, () => {})
+    try {
+      return await operation
+    } catch {
+      return json({ error: '暂时无法访问 Worker KV，请稍后重试' }, 503)
+    }
+  }
+
+  private async mutate(request: Request) {
+    const { storage } = this.state
+    const kv = this.env.KV
+    if (request.method === 'DELETE') {
+      const name = new URL(request.url).pathname.slice(accountBackupPath.length + 1)
+      if (!namePattern.test(name)) return json({ error: '备份名称无效' }, 400)
+      const key = prefix + name
+      if (await storage.get(key) !== undefined) {
+        await kv.delete(key)
+        await storage.delete(key)
+      }
+      return new Response(null, { status: 204, headers })
+    }
+
+    const file = await request.json<Metadata>()
+    const { email, region } = file
+    const keys = candidateKeys(file)
+    const owners = await storage.get<string>(keys)
+    // Candidate sets can overlap when an email prefix itself ends in a number.
+    const existing = keys.find(key => owners.get(key) === email)
+    let target = existing
+    if (!target) {
+      for (const key of keys) {
+        if (!owners.has(key) && await kv.get(key) === null) {
+          target = key
+          // Persist ownership before writing to KV so retries survive restarts.
+          await storage.put(key, email)
+          break
+        }
+      }
+    }
+    if (!target) return json({ error: '同名账号备份已达上限' }, 409)
+    const { format, version, updatedAt } = file
+    await kv.put(target, JSON.stringify(file), { metadata: { format, version, email, region, updatedAt } })
+    return json({ name: target.slice(prefix.length) }, 201)
+  }
+}
+
+function writer(env: Env) {
+  const binding = env.ACCOUNT_BACKUP_WRITER
+  if (!binding) throw new Error('Missing account backup writer binding')
+  return binding.get(binding.idFromName('account-backups'))
+}
+
+async function writeBackup(request: Request, env: Env) {
   if (request.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
     return json({ error: '备份请求必须使用 JSON' }, 415)
   }
@@ -68,18 +128,18 @@ async function writeBackup(request: Request, kv: KVNamespace) {
       base64Length(file.salt) !== 16 || base64Length(file.iv) !== 12 || base64Length(file.ciphertext) <= 16) {
     return json({ error: '请提交一份有效的加密账号备份' }, 400)
   }
-  const name = await backupName(meta)
-  await kv.put(prefix + name, JSON.stringify({
-    ...meta, salt: file.salt, iv: file.iv, ciphertext: file.ciphertext,
-  }), { metadata: meta })
-  return json({ name }, 201)
+  return writer(env).fetch(new Request(request.url, {
+    method: 'PUT',
+    body: JSON.stringify({ ...meta, salt: file.salt, iv: file.iv, ciphertext: file.ciphertext }),
+  }))
 }
 
-export async function handleAccountBackups(request: Request, url: URL, kv: KVNamespace) {
+export async function handleAccountBackups(request: Request, url: URL, env: Env) {
   const { method } = request
+  const kv = env.KV
   try {
     if (url.pathname === accountBackupPath) {
-      if (method === 'PUT') return await writeBackup(request, kv)
+      if (method === 'PUT') return await writeBackup(request, env)
       if (method !== 'GET') return methodNotAllowed('GET, PUT')
       const cursor = url.searchParams.get('cursor') ?? undefined
       if (cursor !== undefined && (!cursor || cursor.length > 4096)) {
@@ -90,7 +150,7 @@ export async function handleAccountBackups(request: Request, url: URL, kv: KVNam
       for (const key of page.keys) {
         const name = key.name.slice(prefix.length)
         const file = metadata(key.metadata)
-        if (key.name.startsWith(prefix) && namePattern.test(name) && file) records.push({ name, file })
+        if (key.name.startsWith(prefix) && file && candidateKeys(file).includes(key.name)) records.push({ name, file })
       }
       return json({ records, cursor: page.list_complete ? null : page.cursor })
     }
@@ -103,8 +163,7 @@ export async function handleAccountBackups(request: Request, url: URL, kv: KVNam
       return new Response(file, { headers: { ...headers, 'content-type': 'application/json' } })
     }
     if (method === 'DELETE') {
-      await kv.delete(prefix + name)
-      return new Response(null, { status: 204, headers })
+      return await writer(env).fetch(new Request(url, { method }))
     }
     return methodNotAllowed('GET, DELETE')
   } catch {
