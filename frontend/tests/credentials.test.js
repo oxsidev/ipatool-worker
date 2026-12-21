@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { backupAccounts } from '../utils/accountBackup.js'
 import { ensureInitialized, isUnlocked, loadAppleAccount, lockMasterPin, saveAppleAccount } from '../utils/credentials.js'
 
 test('credential initialization shares a committed key and preserves legacy or corrupt records', async () => {
@@ -57,9 +58,22 @@ test('credential initialization shares a committed key and preserves legacy or c
     assert.equal(adds, 1)
     const account = { email: 'mock@example.com', password: 'synthetic', region: 'US' }
     await saveAppleAccount(account)
+    const { iv, ct } = stores.apple.get(account.email)
+    const rawKey = stores.meta.get('master').exportedKey
+    const key = await crypto.subtle.importKey('raw', rawKey, 'AES-GCM', false, ['decrypt'])
+    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct)
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(plain)), { password: 'synthetic', region: 'US' })
     lockMasterPin()
     await ensureInitialized()
     assert.deepEqual(await loadAppleAccount(account.email), account)
+    const files = new Map()
+    const dav = {
+      async ensureDirectory() {},
+      async put(name, file) { files.set(name, file) },
+    }
+    const backups = await backupAccounts([account.email], loadAppleAccount, dav, 'synthetic-master')
+    assert.equal(backups[0].ok, true)
+    assert.equal(files.size, 1)
     assert.equal(adds, 1)
 
     for (const meta of [{ id: 'master' }, { id: 'master', exportedKey: new Uint8Array(1) }]) {

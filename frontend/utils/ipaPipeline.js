@@ -6,7 +6,9 @@
 // CDN range requests get a few attempts with backoff, never an endless loop.
 
 import { Store } from './appleApi.js'
-import { withApple2042Recovery } from './appleSessionRecovery.js'
+import { isAuthorizationFailure } from './appleSessionRecovery.js'
+import { classifyAppleLoginState, failureCode, failureText, LOGIN_STATES } from './appleLoginState.js'
+import { codeStep, initialLoginState, isCompleteCode, LOGIN_STEPS, submitLogin } from './appleLoginFlow.js'
 import { classifyPurchaseStatus } from './purchaseStatus.js'
 import { uploadMultipart } from './r2Upload.js'
 import * as wakeLock from './wakeLock.js'
@@ -24,7 +26,7 @@ let wasmModule = null
 function licenseFailure(stage, license) {
   const purchase = classifyPurchaseStatus(license)
   const specific = purchase.detail && purchase.detail.kind !== 'unknown'
-  const appleMessage = String(license?.customerMessage || '').replace(/[。.!！]+$/, '')
+  const appleMessage = String(license?.appleCustomerMessage || license?.customerMessage || '').replace(/[。.!！]+$/, '')
   // Classified login/region copy wins. Otherwise keep Apple's own sentence
   // (no licence, delisted, unknown) and still attach the next step.
   const message = specific
@@ -35,6 +37,16 @@ function licenseFailure(stage, license) {
     purchaseState: purchase.state,
     appleResult: license,
   })
+}
+
+function purchaseFailure(result) {
+  const text = failureText(result)
+  if (failureCode(result) === '2059' || /confirm|terms|conditions|price|条款|确认|价格/i.test(text)) {
+    const message = result.appleCustomerMessage?.replace(/[。.!！]+$/, '')
+    return new PipelineError('authorize', [message, '请在当前账号地区的 App Store 查看价格、确认购买或接受条款']
+      .filter(Boolean).join('，'))
+  }
+  return licenseFailure('authorize', result)
 }
 
 function sessionExpired(stage, result, fallback) {
@@ -214,11 +226,13 @@ async function fetchIpaToBytes(cdnUrl, onProgress) {
 export async function runPipeline({
   email,
   applePassword,
-  mfa,
   appIdentifier,
   appVerId,
+  appPrice,
   onStage,
+  onAuthRequired,
   savedAuth,
+  accountRegion = savedAuth?.region,
   onAuthUpdated,
   login,
 }) {
@@ -228,123 +242,113 @@ export async function runPipeline({
   try {
 
   const store = new Store()
-  let authInfo = null
-  let licenseDone = false
+  let authInfo = savedAuth?.dsPersonId && savedAuth?.passwordToken ? savedAuth : null
+  let password = applePassword
+  let challengeUsed = false
+  let recovered = false
+  const signal = login?.signal
 
-  async function authenticate(code) {
-    // Transient Apple failures are retried once in retryAppleLogin
-    // (appleLoginRetry.js): bounded backoff, cancellable, and credential /
-    // MFA / locked failures stop immediately because replaying cannot succeed.
-    // Do not wrap this in withRetry as well or the two policies multiply.
-    const auth = await store.authenticate(email, applePassword, code, { signal: login?.signal })
-    login?.signal?.throwIfAborted()
-    if (auth._state !== 'success' || !auth.dsPersonId || !auth.passwordToken) {
-      // Keep the reliability layer's failure classification reachable from the
-      // UI (mfa / locked / credentials), on top of the staged PipelineError.
-      throw new PipelineError(
-        'authorize',
-        auth.customerMessage || 'Apple 登录失败，请核对账号信息后重试',
-        { appleResult: auth },
-      )
+  async function authenticate(reason, challenge = false) {
+    if (challenge && challengeUsed) {
+      throw new PipelineError('authorize', 'Apple 再次要求验证码，本次下载已停止，请重新发起下载')
     }
-    authInfo = { dsPersonId: auth.dsPersonId, passwordToken: auth.passwordToken, region: auth.region }
-    await onAuthUpdated?.({ ...authInfo })
-  }
-
-  async function recoverAuthorization() {
-    stage('apple-auth', 0.02, 'Apple 登录状态已失效，正在重新登录…')
-    if (!applePassword) throw new PipelineError('authorize', '没有可用的账号密码，请到设置里重新登录该账号')
-    // The account's own password is replayed; the verification code (if the
-    // account needs one) is the user's to enter, so it is not guessed here.
-    await authenticate(mfa || '')
-  }
-
-  async function ensureLicense() {
-    return withApple2042Recovery(
-      () => store.ensureLicense(appIdentifier, appVerId, authInfo),
-      recoverAuthorization,
-    ).catch((err) => {
-      throw err instanceof PipelineError ? err : new PipelineError('authorize', err.message, { cause: err })
-    })
-  }
-
-  // Phase 1: Try reusing saved tokens via a quick ensureLicense probe.
-  // Both 2034 and 2042 mean "this token is no longer accepted" — the Rust
-  // implementation treats them as the same session-expiry class. A saved token
-  // is only reused when Apple actually answered the probe with a licence.
-  if (savedAuth?.dsPersonId && savedAuth?.passwordToken) {
-    stage('apple-auth', 0.02, '尝试验证已保存的登录状态…')
-    authInfo = {
-      dsPersonId: savedAuth.dsPersonId,
-      passwordToken: savedAuth.passwordToken,
-      region: savedAuth.region,
+    let state = { ...initialLoginState(), email }
+    if (!password) {
+      stage('apple-auth', 0, '请输入 Apple ID 密码以继续…')
+      password = await onAuthRequired?.({ email, reason, step: LOGIN_STEPS.credentials })
+      signal?.throwIfAborted()
+      if (!password) throw cancelledAuth()
     }
-    let probe = null
-    try {
-      probe = await ensureLicense()
-    } catch (err) {
-      // A probe failure must not abort the download: fall through to a fresh
-      // sign-in, which is the one thing that can fix an expired session.
-      if (!(err instanceof PipelineError) || err.stage !== 'authorize') throw err
-      probe = null
-    }
-    // Only a real licence reuses the saved token. 2034 is the same dead-session
-    // class as 2042 here; the read-only purchase checker still treats a bare
-    // 2034 as already owned when the user asks.
-    if (probe?._state === 'success') {
-      licenseDone = true
-      stage('apple-auth', 0.05, '登录状态有效 ✓')
+    const options = { store, password, signal, onRetry: login?.onRetry }
+    if (challenge) {
+      state = codeStep(state)
     } else {
-      authInfo = null
+      stage('apple-auth', 0, 'Apple ID 登录中…')
+      state = await submitLogin(state, options)
     }
-  }
-
-  // Phase 2: Fresh authentication
-  if (!authInfo) {
-    stage('apple-auth', 0, 'Apple ID 登录中…')
-    await authenticate(mfa)
-  }
-
-  // Phase 3: ensureLicense (buyProduct)
-  if (!licenseDone) {
-    stage('apple-license', 0.05, '确认 license（buyProduct）…')
-    const license = await ensureLicense()
-    // buyProduct answers with no failureType once the licence exists. 2034 /
-    // 2042 mean the session, not the licence, is the problem: withApple2042
-    // Recovery already replayed 2042, so reaching here means the user has to
-    // sign in again. Every other answer keeps the three purchase states.
-    if (license._state !== 'success') {
-      const failureType = String(license.failureType ?? '')
-      if (failureType === '2034' || failureType === '2042') {
-        throw sessionExpired(
-          'authorize',
-          license,
-          'Apple 登录状态已失效，请到设置里重新登录该账号',
-        )
+    if (state.step === LOGIN_STEPS.code) {
+      if (challengeUsed || !onAuthRequired) {
+        throw new PipelineError('authorize', '本次下载无法继续验证，请重新发起下载')
       }
-      throw licenseFailure('authorize', license)
+      challengeUsed = true
+      while (state.step === LOGIN_STEPS.code) {
+        stage('apple-auth', 0, '需要验证码，等待输入…')
+        const code = await onAuthRequired({ email, reason, step: state.step, attempts: state.codeAttempts, error: state.error })
+        signal?.throwIfAborted()
+        if (!code) throw cancelledAuth()
+        if (!isCompleteCode(code)) throw new PipelineError('authorize', '需要 6 位验证码才能继续下载')
+        stage('apple-auth', 0, '正在验证验证码…')
+        state = await submitLogin(state, { ...options, code })
+      }
     }
+    signal?.throwIfAborted()
+    if (state.step !== LOGIN_STEPS.done) throw new PipelineError('authorize', state.error)
+    const { dsPersonId, passwordToken, region } = state.auth
+    if (accountRegion && region && accountRegion !== region) {
+      throw new PipelineError('authorize', 'Apple 账号地区与所选地区不一致，请检查账号地区')
+    }
+    authInfo = { dsPersonId, passwordToken, region: accountRegion || region }
+    await onAuthUpdated?.({ ...authInfo })
+    signal?.throwIfAborted()
   }
 
-  stage('apple-download', 0.1, '获取下载 URL（downloadProduct）…')
-  const dl = await withApple2042Recovery(
-    () => store.downloadProduct(appIdentifier, appVerId, authInfo),
-    recoverAuthorization,
-  )
-  if (dl._state !== 'success') {
-    // downloadProduct already turned Apple's code into an actionable message
-    // (no licence / signed out / delisted). Session codes stay a login problem;
-    // everything else carries the purchase three-state.
-    const failureType = String(dl.failureType ?? '')
-    if (failureType === '2034' || failureType === '2042') {
-      throw sessionExpired(
-        'download-url',
-        dl,
-        'Apple 登录状态已失效，请到设置里重新登录该账号',
-      )
-    }
-    throw licenseFailure('download-url', dl)
+  function cancelledAuth() {
+    const error = new PipelineError('authorize', '已取消 Apple 验证，本次下载已停止')
+    error.cancelled = true
+    return error
   }
+
+  async function requestApple(request, { purchase = false } = {}) {
+    const stageName = purchase ? 'authorize' : 'download-url'
+    async function send() {
+      signal?.throwIfAborted()
+      try {
+        const result = await request()
+        signal?.throwIfAborted()
+        return result
+      } catch (error) {
+        signal?.throwIfAborted()
+        if (!purchase) throw error
+        throw new PipelineError(stageName, 'Apple 未确认获取结果，请先在 App Store 核对购买记录再重试')
+      }
+    }
+    let result = await send()
+    if (!purchase && isAuthorizationFailure(result) && !recovered
+      && classifyAppleLoginState(result) !== LOGIN_STATES.mfaRequired) {
+      recovered = true
+      await authenticate('recover')
+      result = await send()
+    }
+    if (classifyAppleLoginState(result) === LOGIN_STATES.mfaRequired) {
+      await authenticate(purchase ? 'purchase' : 'download', true)
+      result = await send()
+    }
+    if (isAuthorizationFailure(result)) throw sessionExpired(stageName, result, 'Apple 登录状态已失效，请重新登录')
+    if (classifyAppleLoginState(result) === LOGIN_STATES.mfaRequired) {
+      throw new PipelineError(stageName, 'Apple 再次要求验证码，本次下载已停止，请重新发起下载')
+    }
+    return result
+  }
+
+  if (!authInfo) await authenticate('login')
+
+  const download = () => store.downloadProduct(appIdentifier, appVerId, authInfo, { signal })
+  stage('apple-download', 0.05, '获取下载信息…')
+  let dl = await requestApple(download)
+  if (dl._state !== 'success' && classifyPurchaseStatus(dl).state === 'not-purchased') {
+    if (Number(appPrice) > 0) {
+      throw new PipelineError('authorize', '此应用需要付费，请先在当前账号地区的 App Store 确认价格并购买')
+    }
+    stage('apple-license', 0.05, '该账号还没有此应用，正在获取许可…')
+    const license = await requestApple(
+      () => store.ensureLicense(appIdentifier, appVerId, authInfo, { signal }),
+      { purchase: true },
+    )
+    if (license._state !== 'success') throw purchaseFailure(license)
+    stage('apple-license', 0.08, '许可已获取，重新获取下载信息…')
+    dl = await requestApple(download)
+  }
+  if (dl._state !== 'success') throw licenseFailure('download-url', dl)
   const songList0 = dl.songList?.[0]
   if (!songList0) throw new PipelineError('download-url', 'Apple 返回的下载信息为空')
   const cdnUrl = songList0.URL || songList0.url

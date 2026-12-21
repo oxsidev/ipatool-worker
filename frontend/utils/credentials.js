@@ -196,20 +196,33 @@ function ensureKey() {
   return _key
 }
 
-export async function saveAppleAccount({ email, password, dsPersonId, passwordToken, region }) {
+export async function saveAppleAccount({ email, password, dsPersonId, passwordToken, region }, { signal } = {}) {
   const key = ensureKey()
   const data = JSON.stringify({ password, dsPersonId, passwordToken, region })
   const { iv, ct } = await encryptBytes(key, new TextEncoder().encode(data))
   const db = await openDb()
   return new Promise((resolve, reject) => {
+    signal?.throwIfAborted()
     const transaction = db.transaction(STORE_APPLE, 'readwrite')
+    const abort = () => transaction.abort()
+    signal?.addEventListener('abort', abort, { once: true })
+    const cleanup = () => signal?.removeEventListener('abort', abort)
     const request = transaction.objectStore(STORE_APPLE).put({ email, iv, ct })
     // A failing individual put (quota, disk error) surfaces on the request and
     // does not always abort the transaction, which used to leave this promise
     // pending forever — and the caller then reported a successful save.
-    request.onerror = () => reject(request.error || new Error('保存账号失败'))
-    transaction.oncomplete = () => resolve()
-    transaction.onabort = () => reject(transaction.error || new Error('保存账号失败'))
+    request.onerror = () => {
+      cleanup()
+      reject(request.error || new Error('保存账号失败'))
+    }
+    transaction.oncomplete = () => {
+      cleanup()
+      resolve()
+    }
+    transaction.onabort = () => {
+      cleanup()
+      reject(signal?.reason || transaction.error || new Error('保存账号失败'))
+    }
   })
 }
 

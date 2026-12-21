@@ -219,7 +219,41 @@
                   <span class="progress-head__percent">{{ Math.round(progressPercent) }}%</span>
                 </div>
                 <ProgressBar :value="progressPercent" />
-                <AppleLoginRetry :retry="retry" @cancel="cancelLogin" />
+                <AppleLoginRetry
+                  :retry="retry"
+                  @cancel="cancelLogin"
+                />
+                <!-- 下载中途需要验证码：在同一张下载面板里完成第二步，然后继续原下载 -->
+                <template v-if="authStep === 'credentials'">
+                  <MobileInput
+                    v-model="authPassword"
+                    type="password"
+                    label="第 1 步 · Apple ID 密码"
+                    autocomplete="off"
+                    @keyup.enter="submitAuthPassword"
+                  />
+                  <MobileButton
+                    :disabled="!authPassword"
+                    @click="submitAuthPassword"
+                  >
+                    继续登录
+                  </MobileButton>
+                  <MobileButton
+                    type="default"
+                    @click="onCancelCode"
+                  >
+                    取消
+                  </MobileButton>
+                </template>
+                <AppleCodeStep
+                  v-else-if="authStep === 'code'"
+                  :email="selectedAccount"
+                  :error="authError"
+                  :busy="authBusy"
+                  :remaining="authAttemptsLeft"
+                  @submit="onCodeSubmit"
+                  @cancel="onCancelCode"
+                />
                 <pre
                   v-if="logs"
                   class="progress-log"
@@ -325,8 +359,9 @@
 
 <script setup>
 import AppleLoginRetry from './AppleLoginRetry.vue'
+import AppleCodeStep from './AppleCodeStep.vue'
 import { useAppleLoginRetry } from '../composables/useAppleLoginRetry.js'
-import { ref, computed, reactive, onMounted, watch } from 'vue'
+import { ref, computed, reactive, onMounted, onScopeDispose, watch } from 'vue'
 import AccountSelector from './AccountSelector.vue'
 import DownloadHistoryPanel from './DownloadHistoryPanel.vue'
 import PurchaseStatusCard from './PurchaseStatusCard.vue'
@@ -336,6 +371,7 @@ import MobileButton from './MobileButton.vue'
 import ProgressBar from './ProgressBar.vue'
 import { useAppleAccountManager } from '../composables/useAppleAccountManager.js'
 import { runPipeline } from '../utils/ipaPipeline.js'
+import { MAX_CODE_ATTEMPTS, isCompleteCode } from '../utils/appleLoginFlow.js'
 import { Store, lookupApp, searchApps } from '../utils/appleApi.js'
 import { Search } from './icons.js'
 import RetryNote from './RetryNote.vue'
@@ -410,6 +446,82 @@ const favorites = ref(readFavorites(window.localStorage))
 const favoriteFeedback = ref('')
 const checkingFavorite = ref(false)
 const favoriteVersionId = ref('')
+
+// 下载/购买中途需要验证码时，这里就是第二步：pipeline 暂停，等这一格填完再继续。
+const authStep = ref('')
+const authError = ref('')
+const authPassword = ref('')
+const authBusy = ref(false)
+const authAttempts = ref(0)
+const authAttemptsLeft = computed(() => Math.max(0, MAX_CODE_ATTEMPTS - authAttempts.value))
+/** 正在等待验证码的 pipeline 调用；只有一处，重入即忽略 */
+let authWaiter = null
+
+function resetAuthStep() {
+  authStep.value = ''
+  authError.value = ''
+  authAttempts.value = 0
+  authPassword.value = ''
+  authBusy.value = false
+}
+
+/**
+ * pipeline 通过 onAuthRequired 停在这里。resolve 出去的验证码只用于这一次
+ * 登录/购买重放，不进草稿、不进日志。
+ */
+function requestAuthCode({ step, attempts = 0, error = '' }) {
+  if (authWaiter) return Promise.reject(new Error('已经在等待 Apple 验证'))
+  authStep.value = step
+  authError.value = error
+  authAttempts.value = attempts
+  authBusy.value = false
+  return new Promise((resolve, reject) => {
+    authWaiter = { resolve, reject }
+  })
+}
+
+function settleAuthCode(value) {
+  const waiter = authWaiter
+  authWaiter = null
+  authBusy.value = true
+  if (waiter) waiter.resolve(value)
+}
+
+function submitAuthPassword() {
+  if (!authPassword.value || !authWaiter) return
+  settleAuthCode(authPassword.value)
+  authPassword.value = ''
+  authStep.value = ''
+}
+
+function onCodeSubmit(code) {
+  if (!isCompleteCode(code)) {
+    authError.value = '请输入受信任设备上收到的 6 位验证码'
+    return
+  }
+  authError.value = ''
+  settleAuthCode(code)
+}
+
+/** 取消第二步：结束这次下载，不保存半成品 token，也不在后台继续购买 */
+function onCancelCode() {
+  const waiter = authWaiter
+  authWaiter = null
+  authStep.value = ''
+  authError.value = ''
+  downloadError.value = '已取消验证码验证，本次下载已停止'
+  downloadErrorStage.value = ''
+  cancelLogin()
+  if (waiter) {
+    const error = new Error('已取消验证码验证')
+    error.cancelled = true
+    waiter.reject(error)
+  }
+}
+
+onScopeDispose(() => {
+  if (authWaiter) onCancelCode()
+})
 
 function hasFavorite(app, versionId = '') {
   return favorites.value.some(item => sameFavorite(item, { trackId: app.trackId, versionId }))
@@ -622,6 +734,8 @@ watch(online, (isOnline, wasOnline) => {
 })
 
 function selectApp(app, versionId = '') {
+  if (downloading.value) return
+  resetAuthStep()
   favoriteFeedback.value = ''
   favoriteVersionId.value = versionId
   selectedVersionId.value = versionId
@@ -668,6 +782,7 @@ function getPriceLabel(app) {
 
 function retryDownload() {
   if (downloading.value) return
+  resetAuthStep()
   downloadError.value = ''
   downloadErrorStage.value = ''
   startDownload()
@@ -796,8 +911,11 @@ async function startDownload() {
     const result = await runPipeline({
       email: creds.email,
       applePassword: creds.password,
-      mfa: '',
+      accountRegion: creds.region || currentRegion.value,
+      appPrice: selectedApp.value.price,
       login,
+      // 首登或 2034/2042 重登需要验证码时，pipeline 停在这里，面板就地进入第 2 步
+      onAuthRequired: requestAuthCode,
       appIdentifier: appId,
       appVerId,
       savedAuth: creds.dsPersonId && creds.passwordToken ? {
@@ -816,14 +934,14 @@ async function startDownload() {
             accountRegionsMap[email] = newAuth.region
             if (selectedAccount.value === email) currentRegion.value = bindAccountRegion(email, accountRegionsMap).region
           }
-        } catch (e) {
+        } catch {
           // The download can still finish, but the refreshed token was not
           // saved: say so instead of letting the next run silently re-login.
-          console.warn('更新凭据失败:', e)
           credentialWarning.value = '登录凭据未能保存，下次下载可能需要重新登录'
         }
       },
       onStage: ({ stage, progress, message }) => {
+        if (stage !== 'apple-auth') resetAuthStep()
         progressPercent.value = progress * 100
         progressStage.value = message
         logs.value = appendLog(logs.value, `[${stage}] ${message}`)
@@ -845,7 +963,7 @@ async function startDownload() {
           customerMessage: e.appleResult?.customerMessage || e.message || '登录状态已失效',
         })
       : status
-    if (login.signal.aborted) {
+    if (login.signal.aborted || e.cancelled) {
       showProgress.value = false
       downloadError.value = '已取消 Apple 登录'
       historyResult = 'cancelled'
@@ -862,7 +980,7 @@ async function startDownload() {
       historyResult = view.state === 'not-purchased' || view.state === 'session-expired' || view.state === 'unknown'
         ? view.state
         : 'failed'
-      downloadError.value = ''
+      downloadError.value = view.state === 'unknown' ? e.message : ''
       downloadErrorStage.value = ''
       progressStage.value = `${e.stageLabel || '下载'}失败`
     } else if (e.stage === 'authorize' || e.appleResult?.needsMfa || e.appleResult?.loginFailure === 'mfa') {
@@ -886,8 +1004,17 @@ async function startDownload() {
       progressStage.value = `${downloadErrorStage.value || '下载'}失败`
     }
   } finally {
+    resetAuthStep()
     recordDownload(historyResult, historyVersion)
     downloading.value = false
+    if (authWaiter) {
+      // The download ended while the code step was open: stop waiting instead
+      // of leaving a promise (and its credentials) hanging.
+      const waiter = authWaiter
+      authWaiter = null
+      authStep.value = ''
+      waiter.reject(new Error('下载已结束'))
+    }
   }
 }
 </script>

@@ -52,6 +52,17 @@ function view(state, detail) {
   }
 }
 
+// A 5xx from Apple, or the reliability layer's own temporary classification,
+// says nothing about ownership: the purchase must be retried, not repeated.
+const TRANSIENT_CODES = new Set(['network', 'timeout', 'rate_limit', 'upstream'])
+
+function isTransientResult(result) {
+  if (result.network) return true
+  if (TRANSIENT_CODES.has(String(result.code ?? ''))) return true
+  if (result.loginFailure === 'temporary' || result.loginFailure === 'rate-limit') return true
+  return typeof result.status === 'number' && (result.status === 429 || result.status >= 500)
+}
+
 export function isPurchasedResult(result = {}) {
   if (result.purchased === true && result.needsPurchase !== true) return true
   if (result._state === 'success') return true
@@ -87,9 +98,7 @@ export function isNotPurchasedResult(result = {}) {
 
 export function classifyPurchaseStatus(input) {
   const result = input && typeof input === 'object' ? input : {}
-  if (result.network || result.code === 'network' || result.code === 'timeout' || result.code === 'rate_limit') {
-    return view('unknown')
-  }
+  if (isTransientResult(result)) return view('unknown')
   if (isPurchasedResult(result)) return view('purchased')
   const detail = describeLoginFailure({ ...result, purpose: 'purchase-status' })
   if (detail.kind === 'region') return view('unknown', detail)
