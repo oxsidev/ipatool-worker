@@ -12,20 +12,22 @@
       @click="open = !open"
     >
       <span class="account-identity">
-        <span class="account-email" :title="modelValue">{{ modelValue || '暂无本地账号' }}</span>
+        <span class="account-email" :title="modelValue">{{ modelValue || emptyLabel }}</span>
         <span v-if="modelValue" class="account-region">{{ regionText(modelValue) }}</span>
       </span>
       <SvgIcon class="account-icon" :icon="chevronDownIcon" />
     </button>
 
     <div v-if="open" class="account-menu" aria-label="本地账号">
+      <p v-if="readError" class="account-feedback" role="alert">{{ readError }}</p>
       <button
         v-if="!accounts.length"
         type="button"
         class="account-pick"
+        :disabled="loading"
         @click="addAccount"
       >
-        前往设置添加
+        {{ readError ? '前往设置重试' : '前往设置添加' }}
       </button>
       <div v-for="email in accounts" :key="email" class="account-row">
         <button
@@ -66,7 +68,7 @@
 </template>
 
 <script setup>
-import { onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import SvgIcon from './SvgIcon.vue'
 import { formatRegionLabel } from '../utils/regionIdentity.js'
 import chevronDownIcon from '../assets/icons/chevron-down.svg?raw'
@@ -79,6 +81,8 @@ const props = defineProps({
   defaultEmail: { type: String, default: '' },
   defaultFeedback: { type: Object, default: () => ({}) },
   selectionFeedback: { type: String, default: '' },
+  readError: { type: String, default: '' },
+  loading: Boolean,
   busy: Boolean,
 })
 
@@ -86,6 +90,10 @@ const emit = defineEmits(['add-account', 'select', 'set-default'])
 const root = ref(null)
 const trigger = ref(null)
 const open = ref(false)
+const emptyLabel = computed(() => {
+  if (props.readError) return '本地账号读取失败'
+  return props.loading ? '正在读取本地账号…' : '暂无本地账号'
+})
 
 function regionText(email) {
   return formatRegionLabel(props.accountRegions[email])

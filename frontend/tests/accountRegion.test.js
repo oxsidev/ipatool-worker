@@ -59,6 +59,18 @@ test('default account is remembered and preferred over the first account', () =>
   assert.equal(JSON.stringify(storage.data).includes('password'), false)
 })
 
+test('account selection preserves a restored IndexedDB key with surrounding whitespace', () => {
+  const email = ' restored@example.com '
+  const accounts = [email]
+  const storage = memoryStorage()
+  assert.equal(resolveSelectedAccount({ accounts }), email)
+  assert.equal(writeDefaultAccount(email, accounts, storage), email)
+  assert.equal(readDefaultAccount(storage), email)
+  assert.equal(bindAccountRegion(email, { [email]: 'GB' }).region, 'GB')
+  forgetDefaultAccount(email, storage)
+  assert.equal(readDefaultAccount(storage), '')
+})
+
 test('switching accounts switches only that account region', () => {
   const regions = { 'cn@icloud.com': 'CN', 'us@icloud.com': 'us' }
   const cn = bindAccountRegion('cn@icloud.com', regions)

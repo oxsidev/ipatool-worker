@@ -58,6 +58,7 @@
                 <MobileButton
                   v-if="encryptionError"
                   size="small"
+                  :loading="accountManager.loading.value"
                   @click="refreshState"
                 >
                   重试
@@ -74,7 +75,16 @@
           v-if="encryptionReady"
           class="settings-card"
         >
-          <p v-if="accountManager.readError.value || accountReadError" role="alert">{{ accountManager.readError.value || accountReadError }}</p>
+          <div v-if="accountManager.readError.value || accountReadError">
+            <p role="alert">{{ accountManager.readError.value || accountReadError }}</p>
+            <MobileButton
+              size="small"
+              :loading="accountManager.loading.value"
+              @click="refreshState"
+            >
+              重试
+            </MobileButton>
+          </div>
           <p v-else-if="!appleEmails.length" role="status">暂无本地账号，请添加或从备份恢复</p>
           <div
             v-for="email in appleEmails"
@@ -226,7 +236,7 @@
         <div class="settings-card">
           <AccountBackup
             :ready="encryptionReady"
-            @restored="refreshState"
+            @restored="refreshRestoredAccounts"
           />
         </div>
 
@@ -237,7 +247,7 @@
           <AccountBackup
             kv
             :ready="encryptionReady"
-            @restored="refreshState"
+            @restored="refreshRestoredAccounts"
           />
         </div>
 
@@ -372,7 +382,7 @@ const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'd
 
 const encryptionReady = ref(false)
 const encryptionError = ref('')
-const appleEmails = ref([])
+const appleEmails = accountManager.accounts
 const ADD_DRAFT = 'settings-add-account'
 // 只记住邮箱：Apple 密码与二次验证码不进任何持久存储，只存在于本页内存里。
 const savedDraft = hydrate({ email: '' }, ADD_DRAFT)
@@ -414,25 +424,26 @@ function defaultButtonText(email) {
   return '设为默认'
 }
 
-async function refreshAccounts() {
-  accountReadError.value = ''
-  appleEmails.value = accountManager.accounts.value
-  const regions = {}
-  for (const email of appleEmails.value) {
+watch(appleEmails, async (emails, _, onCleanup) => {
+  let stale = false
+  onCleanup(() => { stale = true })
+  const results = await Promise.all(emails.map(async email => {
     try {
-      const creds = await loadAppleAccount(email)
-      regions[email] = creds?.region || ''
+      return [email, (await loadAppleAccount(email))?.region || '']
     } catch {
-      regions[email] = '无法解密'
-      accountReadError.value = '部分本地账号无法读取或解密，原始记录已保留'
+      return [email, '无法解密']
     }
-  }
-  accountRegions.value = regions
-}
+  }))
+  if (stale) return
+  accountRegions.value = Object.fromEntries(results)
+  accountReadError.value = results.some(([, region]) => region === '无法解密')
+    ? '部分本地账号无法读取或解密，原始记录已保留' : ''
+}, { immediate: true })
 
 async function refreshRestoredAccounts() {
-  await accountManager.refreshAccounts()
-  await refreshAccounts()
+  // Always start a list read after the import commits, even if a focus
+  // refresh had already started before the first restored write.
+  await accountManager.refreshAccounts().catch(() => {})
 }
 
 async function refreshState() {
@@ -440,7 +451,6 @@ async function refreshState() {
   try {
     await accountManager.refreshState()
     encryptionReady.value = isUnlocked()
-    if (encryptionReady.value) await refreshAccounts()
   } catch {
     encryptionError.value = accountManager.readError.value || '无法初始化本地凭据加密'
   }
@@ -451,11 +461,18 @@ async function onDeleteAccount(email) {
   deletingEmail.value = email
   try {
     if (!await Confirm.show({ title: '删除账号', message: `删除 ${email}？`, type: 'danger' })) return
+    if (!await Confirm.show({
+      title: '再次确认删除本地账号',
+      message: '删除后需要重新添加或从备份恢复',
+    })) return
     await deleteAppleAccount(email)
-    forgetDefaultAccount(email, localStorage)
-    await refreshRestoredAccounts()
-    await refreshAccounts()
     Toast.success('Apple 账号已删除')
+    try {
+      forgetDefaultAccount(email, localStorage)
+    } catch {
+      // The default is only a preference. The account deletion has committed.
+    }
+    await accountManager.refreshAccounts().catch(() => {})
   } catch {
     Toast.error('无法删除本地账号，请重试')
   } finally {
@@ -558,15 +575,15 @@ async function onAddAccount(code = '') {
       // Apple accepted the login but the browser refused to store it; saying
       // "added" here would promise an account that will not be there later.
       loginState.value = restartLogin(next)
-      addForm.error = '账号验证成功，但浏览器无法保存（存储空间不足或被禁用），请清理空间后重试'
+      addForm.error = '账号验证成功，但无法确认本地保存，请重试'
       addForm.retryable = false
       return
     }
 
     resetAddForm()
     addForm.success = '账号已添加'
-    await refreshRestoredAccounts()
     Toast.success('Apple 账号已添加')
+    await refreshRestoredAccounts()
   } catch (e) {
     if (login.signal.aborted) {
       return

@@ -38,7 +38,7 @@ test('saveAppleAccount rejects instead of hanging when the write fails', async (
             // browser, may never abort the transaction. Neither path may leave
             // the caller waiting forever.
             request.error = new DOMException('quota exceeded', 'QuotaExceededError')
-            request.onerror()
+            request.onerror({ target: request })
             if (failMode === 'abort') tx.onabort()
           })
           return request

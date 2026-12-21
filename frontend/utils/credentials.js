@@ -20,12 +20,14 @@ const VERIFIER_TEXT = 'ipatool-master-verifier-v1'
 let _key = null
 let _dbPromise = null
 let initialization
+const loadedRecords = new WeakMap()
+let persistenceRequested = false
 
 function openDb() {
   if (_dbPromise) return _dbPromise
   _dbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION)
-    req.onupgradeneeded = (evt) => {
+    req.onupgradeneeded = () => {
       const db = req.result
       if (!db.objectStoreNames.contains(STORE_META)) {
         db.createObjectStore(STORE_META, { keyPath: 'id' })
@@ -43,9 +45,23 @@ function openDb() {
     req.onblocked = () => fail(new Error('浏览器凭据存储被其他页面占用'))
     req.onsuccess = () => {
       clearTimeout(timer)
-      resolve(req.result)
+      const db = req.result
       // A late open after rejection must not block a future schema upgrade.
-      if (_dbPromise !== pending) req.result.close()
+      if (_dbPromise !== pending) {
+        db.close()
+        return
+      }
+      const invalidate = () => {
+        if (_dbPromise !== pending) return
+        _dbPromise = null
+        _key = null
+      }
+      db.onversionchange = () => {
+        db.close()
+        invalidate()
+      }
+      db.onclose = invalidate
+      resolve(db)
     }
     req.onerror = () => fail(req.error)
   }).catch(error => {
@@ -69,15 +85,15 @@ async function getMeta() {
   })
 }
 
-async function putMeta(meta, initialize = false) {
+async function putMeta(meta) {
   const db = await openDb()
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_META, 'readwrite')
     const store = tx.objectStore(STORE_META)
     const record = { id: 'master', ...meta }
-    const request = initialize ? store.add(record) : store.put(record)
+    const request = store.add(record)
     tx.oncomplete = () => resolve()
-    tx.onabort = () => reject(request.error || tx.error)
+    tx.onabort = () => reject(tx.error || request.error)
   })
 }
 
@@ -144,7 +160,7 @@ export async function ensureInitialized() {
 }
 
 async function restoreKey(meta) {
-  if (!meta?.exportedKey) throw new Error('无法读取旧版本的本地凭据密钥')
+  if (!meta?.exportedKey) throw new Error('无法读取本地凭据密钥')
   _key = await importKey(meta.exportedKey)
 }
 
@@ -155,13 +171,18 @@ async function initializeKey() {
     return true
   }
 
+  if ((await listAppleAccounts()).length) {
+    // The metadata may have appeared while another tab initialized and saved.
+    await restoreKey(await getMeta())
+    return true
+  }
   const key = await generateAesKey()
   const rawKey = await exportKey(key)
   const salt = crypto.getRandomValues(new Uint8Array(16))
   const verifier = await encryptBytes(key, new TextEncoder().encode(VERIFIER_TEXT))
 
   try {
-    await putMeta({ salt, verifierIv: verifier.iv, verifierCt: verifier.ct, exportedKey: rawKey }, true)
+    await putMeta({ salt, verifierIv: verifier.iv, verifierCt: verifier.ct, exportedKey: rawKey })
     _key = key
   } catch (error) {
     if (error?.name !== 'ConstraintError') throw error
@@ -176,17 +197,7 @@ async function initializeKey() {
 export async function setMasterPin(pin) {
   // Legacy — not needed in v2 but kept to avoid import errors
   if (typeof pin !== 'string' || pin.length < 4) throw new Error('PIN 至少 4 位')
-  const salt = crypto.getRandomValues(new Uint8Array(16))
-  const key = await generateAesKey()
-  const verifier = await encryptBytes(key, new TextEncoder().encode(VERIFIER_TEXT))
-  const rawKey = await exportKey(key)
-  await putMeta({
-    salt,
-    verifierIv: verifier.iv,
-    verifierCt: verifier.ct,
-    exportedKey: rawKey,
-  })
-  _key = key
+  await ensureInitialized()
 }
 
 export async function autoGeneratePin() {
@@ -208,34 +219,106 @@ function ensureKey() {
   return _key
 }
 
-export async function saveAppleAccount({ email, password, dsPersonId, passwordToken, region }, { signal } = {}) {
+function sameBytes(expected, actual) {
+  return expected instanceof Uint8Array && actual instanceof Uint8Array
+    && expected.length === actual.length && expected.every((byte, index) => byte === actual[index])
+}
+
+function sameRecord(expected, actual) {
+  return actual?.email === expected.email
+    && sameBytes(expected.iv, actual.iv) && sameBytes(expected.ct, actual.ct)
+}
+
+export async function requestCredentialPersistence() {
+  if (persistenceRequested) return
+  persistenceRequested = true
+  try {
+    await globalThis.navigator?.storage?.persist?.()
+  } catch {
+    // Best-effort storage remains usable if permission is unavailable.
+  }
+}
+
+export async function saveAppleAccount({ email, password, dsPersonId, passwordToken, region }, {
+  signal, expected, createOnly = false,
+} = {}) {
+  if (typeof email !== 'string' || !email.trim() || typeof password !== 'string' || !password) {
+    throw new Error('账号或密码为空，无法保存本地凭据')
+  }
   const key = ensureKey()
   const data = JSON.stringify({ password, dsPersonId, passwordToken, region })
   const { iv, ct } = await encryptBytes(key, new TextEncoder().encode(data))
   const db = await openDb()
-  return new Promise((resolve, reject) => {
+  if (key !== ensureKey()) throw new Error('本地凭据存储连接已变更，请重试')
+  const record = { email, iv, ct }
+  await new Promise((resolve, reject) => {
     signal?.throwIfAborted()
     const transaction = db.transaction(STORE_APPLE, 'readwrite')
+    const store = transaction.objectStore(STORE_APPLE)
     const abort = () => transaction.abort()
     signal?.addEventListener('abort', abort, { once: true })
     const cleanup = () => signal?.removeEventListener('abort', abort)
-    const request = transaction.objectStore(STORE_APPLE).put({ email, iv, ct })
-    // A failing individual put (quota, disk error) surfaces on the request and
-    // does not always abort the transaction, which used to leave this promise
-    // pending forever — and the caller then reported a successful save.
-    request.onerror = () => {
+    let failure
+
+    const failRequest = (event) => {
       cleanup()
-      reject(request.error || new Error('保存账号失败'))
+      reject(event.target?.error || new Error('保存账号失败'))
     }
+    const failVerification = (message) => {
+      failure = new Error(message)
+      transaction.abort()
+    }
+    const write = () => {
+      const request = store.put(record)
+      request.onerror = failRequest
+      request.onsuccess = () => {
+        // Verify the exact encrypted payload in the same transaction so a
+        // failed read-back rolls back the write and preserves the old row.
+        const read = store.get(email)
+        read.onerror = failRequest
+        read.onsuccess = () => {
+          if (!sameRecord(record, read.result)) failVerification('无法读回保存的本地账号')
+        }
+      }
+    }
+
     transaction.oncomplete = () => {
       cleanup()
       resolve()
     }
     transaction.onabort = () => {
       cleanup()
-      reject(signal?.reason || transaction.error || new Error('保存账号失败'))
+      reject(signal?.reason || failure || transaction.error || new Error('保存账号失败'))
+    }
+    if (expected || createOnly) {
+      const read = store.get(email)
+      read.onerror = failRequest
+      read.onsuccess = () => {
+        const matches = createOnly ? !read.result : sameRecord(expected, read.result)
+        if (!matches) {
+          failVerification('本地账号已在其他操作中变更，请刷新后重试')
+          return
+        }
+        write()
+      }
+    } else {
+      write()
     }
   })
+  void requestCredentialPersistence()
+  return record
+}
+
+export async function updateAppleAccountSession(account, updates, { signal } = {}) {
+  const expected = loadedRecords.get(account)
+  if (!expected) throw new Error('无法确认本地账号当前记录，请刷新后重试')
+  const updated = { ...account }
+  for (const field of ['dsPersonId', 'passwordToken', 'region']) {
+    if (updates[field]) updated[field] = updates[field]
+  }
+  const record = await saveAppleAccount(updated, { expected, signal })
+  loadedRecords.set(updated, record)
+  return updated
 }
 
 export async function loadAppleAccount(email) {
@@ -253,7 +336,9 @@ export async function loadAppleAccount(email) {
         }
         try {
           const pt = await decryptBytes(key, req.result.ct, req.result.iv)
-          resolve({ email, ...JSON.parse(new TextDecoder().decode(pt)) })
+          const account = { ...JSON.parse(new TextDecoder().decode(pt)), email }
+          loadedRecords.set(account, req.result)
+          resolve(account)
         } catch (error) {
           reject(error)
         }
@@ -271,9 +356,22 @@ export async function listAppleAccounts() {
   try {
     return await new Promise((resolve, reject) => {
       timer = setTimeout(() => reject(new Error('浏览器账号列表读取超时')), 10_000)
-      const req = txStore(db, STORE_APPLE, 'readonly').getAllKeys()
-      req.onsuccess = () => resolve(req.result || [])
-      req.onerror = () => reject(req.error)
+      const tx = db.transaction(STORE_APPLE, 'readonly')
+      const store = tx.objectStore(STORE_APPLE)
+      const keys = store.getAllKeys()
+      const count = store.count()
+      tx.oncomplete = () => {
+        const emails = keys.result
+        if (!Array.isArray(emails) || emails.length !== count.result
+          || emails.some(email => typeof email !== 'string' || !email.trim())) {
+          reject(new Error('本地账号记录与列表不一致'))
+          return
+        }
+        resolve(emails)
+      }
+      keys.onerror = () => reject(keys.error)
+      count.onerror = () => reject(count.error)
+      tx.onabort = () => reject(tx.error || new Error('浏览器账号列表读取中断'))
     })
   } finally {
     clearTimeout(timer)
@@ -285,7 +383,13 @@ export async function deleteAppleAccount(email) {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_APPLE, 'readwrite')
     tx.objectStore(STORE_APPLE).delete(email)
-    tx.oncomplete = () => resolve()
-    tx.onabort = () => reject(tx.error)
+    tx.oncomplete = () => {
+      console.info('[ipatool] 本地 Apple 账号删除已提交')
+      resolve()
+    }
+    tx.onabort = () => {
+      console.warn('[ipatool] 本地 Apple 账号删除失败')
+      reject(tx.error || new Error('无法删除本地账号'))
+    }
   })
 }

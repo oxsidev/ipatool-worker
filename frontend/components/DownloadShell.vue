@@ -871,6 +871,7 @@ async function startDownload() {
     const appId = String(selectedApp.value.trackId)
     const appVerId = selectedVersionId.value || undefined
 
+    let savedAccount = creds
     const result = await runPipeline({
       email: creds.email,
       applePassword: creds.password,
@@ -888,11 +889,11 @@ async function startDownload() {
       } : null,
       onAuthUpdated: async (newAuth) => {
         try {
-          await accountManager.updateAccountCredentials(email, {
+          savedAccount = await accountManager.updateAccountCredentials(email, {
             dsPersonId: newAuth.dsPersonId,
             passwordToken: newAuth.passwordToken,
             region: newAuth.region || creds.region,
-          })
+          }, { account: savedAccount, signal: login.signal })
           if (newAuth.region) setRegion(email, newAuth.region)
         } catch {
           // The download can still finish, but the refreshed token was not
