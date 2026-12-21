@@ -1,7 +1,31 @@
 const FORMAT = 'ipatool-account'
 const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8', { fatal: true })
-export const accountFilePattern = /^acct-[0-9a-f]{64}\.json$/
+const legacyFilePattern = /^acct-[0-9a-f]{64}\.json$/
+const readableFilePattern = /^[A-Z]{2}-[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,135}\.json$/
+export const accountFilePattern = {
+  test: name => legacyFilePattern.test(name) || readableFilePattern.test(name),
+}
+
+function backupRegion(region) {
+  return typeof region === 'string' && /^[a-z]{2}$/i.test(region.trim())
+    ? region.trim().toUpperCase()
+    : 'ZZ'
+}
+
+export function accountFilename(email, region) {
+  const prefix = email.split('@')[0].replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/^\.+/, '').slice(0, 120).replace(/[.]+$/, '')
+  return `${backupRegion(region)}-${prefix || 'account'}.json`
+}
+
+function filenameSequence(name, base) {
+  if (name === base) return 1
+  const stem = base.slice(0, -5)
+  if (!name.startsWith(stem + '-')) return 0
+  const suffix = name.slice(stem.length + 1, -5)
+  return /^[2-9]$|^[1-9][0-9]{1,14}$/.test(suffix) ? Number(suffix) : 0
+}
 
 function toBase64(bytes) {
   let binary = ''
@@ -14,7 +38,7 @@ function fromBase64(value) {
   return Uint8Array.from(atob(value), char => char.charCodeAt(0))
 }
 
-export async function accountFilename(email) {
+async function legacyFilename(email) {
   const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(email)))
   return 'acct-' + Array.from(hash, byte => byte.toString(16).padStart(2, '0')).join('') + '.json'
 }
@@ -82,7 +106,7 @@ export async function decryptAccount(file, master) {
 
 export async function backupAccounts(emails, load, dav, master) {
   const results = []
-  let directoryReady = false
+  let names
   let directoryError
   for (const email of emails) {
     try {
@@ -91,18 +115,50 @@ export async function backupAccounts(emails, load, dav, master) {
         results.push({ email, ok: false, message: '已跳过，缺少密码' })
         continue
       }
-      if (!directoryReady && !directoryError) {
+      if (!names && !directoryError) {
         try {
           await dav.ensureDirectory()
-          directoryReady = true
+          names = new Set(await dav.list())
         } catch (error) {
           directoryError = error
         }
       }
       if (directoryError) throw directoryError
-      const file = await encryptAccount({ ...account, region: account.region || 'US' }, master)
-      await dav.put(await accountFilename(email), file)
-      results.push({ email, ok: true, message: '备份成功' })
+      const region = backupRegion(account.region)
+      const base = accountFilename(account.email, region)
+      let ownName
+      for (const candidate of names) {
+        if (!readableFilePattern.test(candidate) || !filenameSequence(candidate, base)) continue
+        try {
+          const existing = parseBackup(await dav.get(candidate))
+          if (existing.email === account.email && backupRegion(existing.region) === region) {
+            ownName = candidate
+            break
+          }
+        } catch {
+          // Unreadable files remain reserved.
+        }
+      }
+
+      const file = await encryptAccount({ ...account, region }, master)
+      let name = ownName
+      if (name) {
+        await dav.put(name, file)
+      } else {
+        const occupied = new Set([...names].map(candidate => candidate.toLowerCase()))
+        let rejectedCreates = 0
+        for (let sequence = 1; ; sequence++) {
+          name = sequence === 1 ? base : `${base.slice(0, -5)}-${sequence}.json`
+          if (occupied.has(name.toLowerCase())) continue
+          // Keep the name reserved even if the request times out after writing.
+          names.add(name)
+          if (await dav.put(name, file, { createOnly: true }) !== false) break
+          if (++rejectedCreates === 10) {
+            throw new Error('WebDAV 连续 10 次拒绝创建备份文件（HTTP 412）')
+          }
+        }
+      }
+      results.push({ email, name, ok: true, message: '备份成功' })
     } catch (error) {
       results.push({ email, ok: false, message: error.message })
     }
@@ -113,13 +169,19 @@ export async function backupAccounts(emails, load, dav, master) {
 export async function listBackups(dav) {
   const records = []
   for (const name of await dav.list()) {
+    if (!accountFilePattern.test(name)) continue
+    const legacy = legacyFilePattern.test(name)
     let file
     try {
       file = parseBackup(await dav.get(name))
-      if (await accountFilename(file.email) !== name) throw new Error('文件名与账号不符')
+      const matches = legacy
+        ? await legacyFilename(file.email) === name
+        : filenameSequence(name, accountFilename(file.email, file.region))
+      if (!matches) throw new Error('文件名与账号不符')
       records.push({ name, file })
     } catch (error) {
-      records.push({ name, email: file?.email, error: error.message })
+      // Readable-looking names can also belong to unrelated JSON files.
+      if (legacy) records.push({ name, email: file?.email, error: error.message })
     }
   }
   return records

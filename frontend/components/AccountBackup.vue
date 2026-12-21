@@ -66,7 +66,7 @@
           class="restore-row"
         >
           <span class="restore-row__text">
-            {{ file?.email || email || name }}
+            {{ file?.email || email || '旧版账号备份' }}
             <small v-if="file">{{ file.region }} · {{ formatTime(file.updatedAt) }}</small>
             <small v-if="error">读取失败 · {{ error }}</small>
           </span>
@@ -131,6 +131,11 @@
           >
             取消
           </MobileButton>
+          <InfoHint
+            v-if="mode === 'backup'"
+            label="关于备份文件名"
+            :lines="['文件名显示地区和邮箱前缀，备份正文仍加密']"
+          />
         </div>
       </template>
 
@@ -172,7 +177,7 @@
         v-for="result in restoreResults"
         :key="result.email"
       >
-        {{ result.email }} · {{ result.message }}
+        {{ result.name || result.email }} · {{ result.message }}
       </li>
     </ul>
     <details v-if="lastBackup">
@@ -182,7 +187,7 @@
           v-for="result in lastBackup.results"
           :key="result.email"
         >
-          {{ result.email }} · {{ result.message }}
+          {{ result.name || result.email }} · {{ result.message }}
         </li>
       </ul>
       <p v-if="!lastBackup.results.length">

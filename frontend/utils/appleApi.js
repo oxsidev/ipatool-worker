@@ -142,8 +142,8 @@ async function proxyFetch({ url, method = 'GET', headers = {}, bodyBytes, sapSig
       headers: json.headers || {},
       finalUrl: json.finalUrl,
     }
-    // Redirects are followed by the Worker on our behalf; whatever the last hop
-    // was, its response is what the caller parses. A 429 is surfaced as an
+    // The Worker returns signed login redirects for the client to handle.
+    // A 429 is surfaced as an
     // error so the caller's retry policy sees the rate limit instead of having
     // to inspect every plist.
     if (result.status === 429) throw upstreamError(result)
@@ -203,8 +203,10 @@ function generateGuid() {
 }
 
 function ensureGuidQuery(endpoint, guid) {
-  if (endpoint.includes('guid=')) return endpoint
-  return endpoint + (endpoint.includes('?') ? '&' : '?') + 'guid=' + guid
+  const url = new URL(endpoint)
+  url.hash = ''
+  if (!url.searchParams.has('guid')) url.searchParams.set('guid', guid)
+  return url.toString()
 }
 
 /**
@@ -377,34 +379,57 @@ export class Store {
       headers: { 'User-Agent': USER_AGENT, Accept: 'application/xml' },
       signal,
     })
-    if (r.status !== 200) throw new Error(`bag returned ${r.status}`)
-    const parsed = parsePlist(utf8(r.body))
-    // Newer bags put authenticateAccount at the top level, older ones nest it
-    // under urlBag. Both are in the wild, so both are accepted.
-    const ep = parsed?.authenticateAccount || parsed?.urlBag?.authenticateAccount
-    if (!ep) throw new Error('bag missing authenticateAccount')
-    // The bag reply itself carries the store pod directive.
+    if (r.status !== 200) return { reason: `bag 返回 HTTP ${r.status}` }
     this._observePod(r.headers, r.finalUrl || url)
-    return ep
+    let parsed
+    try {
+      parsed = parsePlist(utf8(r.body))
+    } catch {
+      return { reason: 'bag（HTTP 200）无法解析 plist' }
+    }
+
+    const candidates = [parsed?.authenticateAccount, parsed?.urlBag?.authenticateAccount]
+    for (const candidate of candidates) {
+      if (typeof candidate !== 'string' || !candidate.trim()) continue
+      const endpoint = approvedAuthEndpoint(normalizeAuthUrl(candidate))
+      if (endpoint) return { endpoint }
+    }
+    const reason = candidates.some((value) => value != null && value !== '')
+      ? 'authenticateAccount 地址无效或未获准'
+      : '缺少 authenticateAccount 和 urlBag.authenticateAccount'
+    return { reason: `bag（HTTP 200）${reason}` }
   }
 
   async authenticate(email, password, mfa, { signal } = {}) {
     signal?.throwIfAborted()
-    let endpoint
+    let discovery
     try {
-      endpoint = normalizeAuthUrl(await this._resolveAuthEndpoint(signal))
+      discovery = await this._resolveAuthEndpoint(signal)
     } catch (e) {
       signal?.throwIfAborted()
       if (e instanceof RequestError && ['rate_limit', 'timeout', 'auth'].includes(e.code)) throw e
       if (e.status === 429) throw e
-      // Endpoint discovery is best-effort: the documented native host is used
-      // when the bag is unreachable.
-      endpoint = null
+      discovery = { reason: e.status ? `bag 请求失败（HTTP ${e.status}）` : 'bag 请求失败' }
     }
-    const nativeFallback = `https://auth.itunes.apple.com/auth/v1/native/fast/?guid=${this.guid}`
-    let url = ensureGuidQuery(approvedAuthEndpoint(endpoint) ?? nativeFallback, this.guid)
+    const nativeFallback = ensureGuidQuery('https://auth.itunes.apple.com/auth/v1/native/fast/', this.guid)
+    let url = discovery.endpoint ? ensureGuidQuery(discovery.endpoint, this.guid) : nativeFallback
+    let fallbackReason = discovery.reason
+    const visited = new Set([url])
+    let redirects = 0
+    const loginFailure = (failureType, status, reason) => ({
+      _state: 'failure',
+      failureType,
+      httpStatus: status,
+      customerMessage: `${fallbackReason ? fallbackReason + '，已尝试原生登录。' : ''}Apple 登录${reason}（HTTP ${status}）`,
+    })
+    const loginHttpError = (response) => {
+      const error = upstreamError(response)
+      error.message = loginFailure('RequestError', response.status, '请求失败').customerMessage
+      return error
+    }
     let inferredRegion = null
     let lastResult = null
+    let lastStatus
     const cleanMfa = String(mfa || '').replace(/\s+/g, '')
 
     // `attempt` tells Apple which sign-in step this is: 4 = Apple ID +
@@ -451,42 +476,50 @@ export class Store {
       const region = regionFromHeaders(r.headers)
       if (region) inferredRegion = region
 
-      // A redirect we cannot follow (the Worker follows the ones it trusts) is
-      // a terminal answer, never something to replay against the same URL.
       if (r.status >= 300 && r.status < 400) {
-        const location = r.headers.location
-        const next = location ? normalizeAuthUrl(new URL(location, url).toString()) : null
-        const target = next ? approvedAuthEndpoint(next) : null
-        if (target) {
-          const nextUrl = ensureGuidQuery(target, this.guid)
-          if (nextUrl !== url) {
-            // A redirect to a pod host is itself the pod directive.
-            this._observePod({}, nextUrl)
-            url = nextUrl
+        const location = headerValue(r.headers, 'location')?.trim()
+        if (![301, 302, 303, 307, 308].includes(r.status)) {
+          return loginFailure('RedirectError', r.status, '收到不支持的重定向状态')
+        }
+        if (!location) {
+          if (r.status === 301 && isBuyHost(new URL(url).hostname) && !visited.has(nativeFallback)) {
+            fallbackReason = '旧版登录端点返回 HTTP 301，缺少 Location'
+            url = nativeFallback
+            visited.add(url)
             round -= 1
             continue
           }
+          return loginFailure('RedirectError', r.status, '重定向缺少 Location')
         }
-        return {
-          _state: 'failure',
-          failureType: 'RedirectError',
-          customerMessage: 'Apple 登录地址异常，请稍后重试',
+        let next
+        try {
+          next = new URL(location, r.finalUrl || url)
+        } catch {
+          return loginFailure('RedirectError', r.status, '重定向 Location 格式无效')
         }
+        const target = approvedAuthEndpoint(normalizeAuthUrl(next.href))
+        if (!target) return loginFailure('RedirectError', r.status, '重定向 Location 不在允许的 Apple HTTPS 登录地址内')
+        const nextUrl = ensureGuidQuery(target, this.guid)
+        if (visited.has(nextUrl)) return loginFailure('RedirectError', r.status, '重定向出现循环')
+        if (redirects >= 4) return loginFailure('RedirectError', r.status, '重定向超过 4 跳')
+        redirects += 1
+        visited.add(nextUrl)
+        this._observePod({}, nextUrl)
+        url = nextUrl
+        round -= 1
+        continue
       }
 
       let result
       try {
         result = parsePlist(utf8(r.body))
       } catch {
-        if (r.status >= 400) throw upstreamError(r)
-        return {
-          _state: 'failure',
-          failureType: 'ParseError',
-          customerMessage: '无法解析 Apple 的响应，请稍后重试',
-        }
+        if (r.status >= 400) throw loginHttpError(r)
+        return loginFailure('ParseError', r.status, '响应无法解析 plist')
       }
-      if (r.status >= 400 && !failureText(result) && classifyAppleLoginState(result) === LOGIN_STATES.unknown) throw upstreamError(r)
+      if (r.status >= 400 && !failureText(result) && classifyAppleLoginState(result) === LOGIN_STATES.unknown) throw loginHttpError(r)
       lastResult = result
+      lastStatus = r.status
 
       // Apple sometimes answers the first sign-in with https://-5000 even for a
       // correct password; replaying once is the documented workaround. A
@@ -516,6 +549,7 @@ export class Store {
       return out
     }
 
+    const missing = ['dsPersonId', 'passwordToken'].filter((field) => !out[field])
     const failure = withLoginState(out)
     const messages = {
       [LOGIN_STATES.mfaRequired]: 'Apple 账号需要二次验证码',
@@ -524,9 +558,10 @@ export class Store {
     }
     return {
       ...failure,
+      httpStatus: lastStatus,
       _state: 'failure',
       customerMessage: messages[failure.loginState] || failure.appleCustomerMessage
-        || 'Apple 登录失败，请核对账号和密码后重试',
+        || loginFailure('MissingCredentials', lastStatus, `响应缺少 ${missing.join('、')}`).customerMessage,
     }
   }
 
