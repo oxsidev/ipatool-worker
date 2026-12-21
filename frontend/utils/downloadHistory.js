@@ -1,3 +1,4 @@
+import { STAGE_LABELS } from './pipelineStages.js'
 import { STORAGE_KEYS } from './storage.js'
 import { normalizeStorefront } from './regionIdentity.js'
 
@@ -24,6 +25,8 @@ export function sanitizeHistoryEntry(entry, now = new Date().toISOString()) {
     accountRegion: normalizeStorefront(entry.accountRegion),
     time,
     result,
+    ...(Object.hasOwn(STAGE_LABELS, entry.stage) ? { stage: entry.stage } : {}),
+    ...(typeof entry.reason === 'string' && entry.reason.trim() ? { reason: entry.reason.trim().slice(0, 500) } : {}),
   }
 }
 

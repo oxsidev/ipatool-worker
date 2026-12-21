@@ -16,7 +16,6 @@ import {
   PipelineError,
   assertCompleteDownload,
   isRetryableError,
-  isRetryableStatus,
   runStage,
   withRetry,
 } from './pipelineStages.js'
@@ -26,7 +25,7 @@ let wasmModule = null
 function licenseFailure(stage, license) {
   const purchase = classifyPurchaseStatus(license)
   const specific = purchase.detail && purchase.detail.kind !== 'unknown'
-  const appleMessage = String(license?.appleCustomerMessage || license?.customerMessage || '').replace(/[。.!！]+$/, '')
+  const appleMessage = String(license?.customerMessage || license?.appleCustomerMessage || '').replace(/[。.!！]+$/, '')
   // Classified login/region copy wins. Otherwise keep Apple's own sentence
   // (no licence, delisted, unknown) and still attach the next step.
   const message = specific
@@ -43,10 +42,10 @@ function purchaseFailure(result) {
   const text = failureText(result)
   if (failureCode(result) === '2059' || /confirm|terms|conditions|price|条款|确认|价格/i.test(text)) {
     const message = result.appleCustomerMessage?.replace(/[。.!！]+$/, '')
-    return new PipelineError('authorize', [message, '请在当前账号地区的 App Store 查看价格、确认购买或接受条款']
-      .filter(Boolean).join('，'))
+    return new PipelineError('purchase', [message, '请在当前账号地区的 App Store 查看价格、确认购买或接受条款']
+      .filter(Boolean).join('，'), { appleResult: result })
   }
-  return licenseFailure('authorize', result)
+  return licenseFailure('purchase', result)
 }
 
 function sessionExpired(stage, result, fallback) {
@@ -73,15 +72,36 @@ function getHeader(headers, name) {
   return headers.get(name) || headers.get(name.toLowerCase()) || headers.get(name.toUpperCase())
 }
 
-function parseTotalSize(resp) {
-  const contentRange = getHeader(resp.headers, 'content-range')
-  if (contentRange) {
-    const m = contentRange.match(/\/([0-9]+)$/)
-    if (m) return Number.parseInt(m[1], 10)
+function rangeMatches(response, start, end, total) {
+  return getHeader(response.headers, 'content-range') === `bytes ${start}-${end}/${total}`
+}
+
+async function readProbe(response, mode) {
+  const match = getHeader(response.headers, 'content-range')?.match(/^bytes 0-0\/(\d+)$/)
+  const total = Number(response.status === 206 ? match?.[1] : getHeader(response.headers, 'content-length'))
+  if (!Number.isSafeInteger(total) || total <= 0) {
+    await response.body?.cancel()
+    throw new Error('CDN 未提供可读取的文件总大小（Content-Range 或 Content-Length）')
   }
-  const contentLength = getHeader(resp.headers, 'content-length')
-  if (contentLength) return Number.parseInt(contentLength, 10)
-  return 0
+  const firstChunk = new Uint8Array(await response.arrayBuffer())
+  if (firstChunk.byteLength !== (response.status === 206 ? 1 : total)) {
+    throw new Error('CDN 探测返回的文件长度不符')
+  }
+  return { mode, total, firstChunk }
+}
+
+function cdnStatusError(status) {
+  const reason = {
+    400: '下载地址无效或协议不受支持',
+    401: '登录会话已失效',
+    403: '访问被拒绝，下载地址可能已过期',
+    404: '找不到下载文件',
+    416: '下载分段不受支持',
+    429: '请求过于频繁',
+  }[status] || '服务器未能提供下载数据'
+  const error = new Error(`CDN 请求失败（HTTP ${status}）：${reason}`)
+  error.status = status
+  return error
 }
 
 function cdnProxyUrl(cdnUrl) {
@@ -112,10 +132,7 @@ async function probeBrowserCdn(cdnUrl) {
       8000
     )
     if (resp.status !== 206 && resp.status !== 200) return null
-    const buf = new Uint8Array(await resp.arrayBuffer())
-    const total = parseTotalSize(resp)
-    if (!total || !buf.byteLength) return null
-    return { mode: 'direct', total, firstChunk: buf, firstRange: getHeader(resp.headers, 'content-range') || '' }
+    return await readProbe(resp, 'direct')
   } catch {
     return null
   }
@@ -129,33 +146,14 @@ async function probeProxyCdn(cdnUrl) {
     cache: 'no-store',
     headers: { Range: 'bytes=0-0' },
   })
-  if (!resp.ok && resp.status !== 206) {
-    const text = await resp.text().catch(() => '')
-    throw new Error(`CDN 探测失败: ${resp.status}${text ? ` ${text}` : ''}`)
+  if (resp.status !== 206 && resp.status !== 200) {
+    await resp.body?.cancel()
+    throw cdnStatusError(resp.status)
   }
-  const buf = new Uint8Array(await resp.arrayBuffer())
-  const total = parseTotalSize(resp)
-  if (!total || !buf.byteLength) {
-    throw new Error('CDN 未返回可用的 Content-Length/Content-Range，已拒绝全量下载以避免 Worker OOM')
-  }
-  return { mode: 'proxy', total, firstChunk: buf, firstRange: getHeader(resp.headers, 'content-range') || '' }
+  return readProbe(resp, 'proxy')
 }
 
-function rangeStartFromProbe(probe) {
-  if (!probe.firstRange) return 0
-  const m = probe.firstRange.match(/^bytes\s+(\d+)-(\d+)\//i)
-  if (!m) return 0
-  return Number.parseInt(m[1], 10)
-}
-
-function rangeEndFromProbe(probe) {
-  if (!probe.firstRange) return probe.firstChunk.byteLength - 1
-  const m = probe.firstRange.match(/^bytes\s+(\d+)-(\d+)\//i)
-  if (!m) return probe.firstChunk.byteLength - 1
-  return Number.parseInt(m[2], 10)
-}
-
-async function fetchRange(cdnUrl, mode, start, end) {
+async function fetchRange(cdnUrl, mode, start, end, total) {
   const url = mode === 'direct' ? cdnUrl : cdnProxyUrl(cdnUrl)
   const expected = end - start + 1
   return withRetry(
@@ -171,13 +169,13 @@ async function fetchRange(cdnUrl, mode, start, end) {
         },
         60_000,
       )
-      if (resp.status !== 206 && resp.status !== 200) {
-        const text = await resp.text().catch(() => '')
-        const err = new Error(`CDN 分段 ${start}-${end} 失败（HTTP ${resp.status}）${text ? ` ${text}` : ''}`)
-        err.status = resp.status
-        // Only server-side / rate-limit failures are worth another attempt.
-        err.retryable = isRetryableStatus(resp.status)
-        throw err
+      if (!resp.ok) {
+        await resp.body?.cancel()
+        throw cdnStatusError(resp.status)
+      }
+      if (resp.status !== 206 || !rangeMatches(resp, start, end, total)) {
+        await resp.body?.cancel()
+        throw new Error('CDN 返回的分段位置或文件总大小不符')
       }
       const buf = new Uint8Array(await resp.arrayBuffer())
       if (buf.byteLength !== expected) {
@@ -193,29 +191,28 @@ async function fetchRange(cdnUrl, mode, start, end) {
 
 async function fetchIpaToBytes(cdnUrl, onProgress) {
   const directProbe = await probeBrowserCdn(cdnUrl)
-  const probe = directProbe || (await probeProxyCdn(cdnUrl))
-  const { mode, total } = probe
-  const out = new Uint8Array(total)
-
-  const firstStart = rangeStartFromProbe(probe)
-  const firstEnd = rangeEndFromProbe(probe)
-  // Refuse to assemble anything that does not start at byte 0: a probe that
-  // began mid-file would leave a hole the CDN never fills.
-  if (firstStart !== 0) {
-    throw new PipelineError('cdn-fetch', `CDN 探测返回了非起始分段（偏移 ${firstStart}）`)
+  if (directProbe) {
+    try {
+      return await assembleIpa(cdnUrl, directProbe, onProgress)
+    } catch {
+      // A later range can fail CORS even when the probe succeeded.
+    }
   }
-  out.set(probe.firstChunk, firstStart)
-  let received = probe.firstChunk.byteLength
-  if (onProgress) onProgress({ received, total, fraction: received / total, mode })
+  return assembleIpa(cdnUrl, await probeProxyCdn(cdnUrl), onProgress)
+}
 
-  let offset = firstEnd + 1
-  while (offset < total) {
-    const end = Math.min(offset + CDN_CHUNK_SIZE - 1, total - 1)
-    const chunk = await fetchRange(cdnUrl, mode, offset, end)
-    out.set(chunk, offset)
+async function assembleIpa(cdnUrl, { mode, total, firstChunk }, onProgress) {
+  const out = firstChunk.byteLength === total ? firstChunk : new Uint8Array(total)
+  if (out !== firstChunk) out.set(firstChunk)
+  let received = firstChunk.byteLength
+  onProgress?.({ received, total, fraction: received / total, mode })
+
+  while (received < total) {
+    const end = Math.min(received + CDN_CHUNK_SIZE - 1, total - 1)
+    const chunk = await fetchRange(cdnUrl, mode, received, end, total)
+    out.set(chunk, received)
     received += chunk.byteLength
-    offset = end + 1
-    if (onProgress) onProgress({ received, total, fraction: received / total, mode })
+    onProgress?.({ received, total, fraction: received / total, mode })
   }
 
   // Whole-file reconciliation before the bytes go anywhere near the patcher.
@@ -299,7 +296,7 @@ export async function runPipeline({
   }
 
   async function requestApple(request, { purchase = false } = {}) {
-    const stageName = purchase ? 'authorize' : 'download-url'
+    const stageName = purchase ? 'purchase' : 'download-url'
     async function send() {
       signal?.throwIfAborted()
       try {
@@ -309,19 +306,19 @@ export async function runPipeline({
       } catch (error) {
         signal?.throwIfAborted()
         if (!purchase) throw error
-        throw new PipelineError(stageName, 'Apple 未确认获取结果，请先在 App Store 核对购买记录再重试')
+        throw new PipelineError(stageName, `Apple 未确认获取结果，请先在 App Store 核对购买记录再重试（${error.message}）`, { cause: error })
       }
     }
-    let result = await send()
+    let result = await runStage(stageName, send)
     if (!purchase && isAuthorizationFailure(result) && !recovered
       && classifyAppleLoginState(result) !== LOGIN_STATES.mfaRequired) {
       recovered = true
-      await authenticate('recover')
-      result = await send()
+      await runStage('authorize', () => authenticate('recover'))
+      result = await runStage(stageName, send)
     }
     if (classifyAppleLoginState(result) === LOGIN_STATES.mfaRequired) {
-      await authenticate(purchase ? 'purchase' : 'download', true)
-      result = await send()
+      await runStage('authorize', () => authenticate(purchase ? 'purchase' : 'download', true))
+      result = await runStage(stageName, send)
     }
     if (isAuthorizationFailure(result)) throw sessionExpired(stageName, result, 'Apple 登录状态已失效，请重新登录')
     if (classifyAppleLoginState(result) === LOGIN_STATES.mfaRequired) {
@@ -330,14 +327,14 @@ export async function runPipeline({
     return result
   }
 
-  if (!authInfo) await authenticate('login')
+  if (!authInfo) await runStage('authorize', () => authenticate('login'))
 
   const download = () => store.downloadProduct(appIdentifier, appVerId, authInfo, { signal })
   stage('apple-download', 0.05, '获取下载信息…')
   let dl = await requestApple(download)
   if (dl._state !== 'success' && classifyPurchaseStatus(dl).state === 'not-purchased') {
     if (Number(appPrice) > 0) {
-      throw new PipelineError('authorize', '此应用需要付费，请先在当前账号地区的 App Store 确认价格并购买')
+      throw new PipelineError('purchase', '此应用需要付费，请先在当前账号地区的 App Store 确认价格并购买', { appleResult: dl })
     }
     stage('apple-license', 0.05, '该账号还没有此应用，正在获取许可…')
     const license = await requestApple(
@@ -353,11 +350,14 @@ export async function runPipeline({
   if (!songList0) throw new PipelineError('download-url', 'Apple 返回的下载信息为空')
   const cdnUrl = songList0.URL || songList0.url
   if (!cdnUrl) throw new PipelineError('download-url', '下载信息缺少 URL')
+  if (!/^https?:\/\//i.test(cdnUrl)) throw new PipelineError('download-url', 'Apple 返回的 CDN 地址协议无效')
+  // An HTTP Apple CDN link is blocked as mixed content on the HTTPS panel.
+  const secureCdnUrl = cdnUrl.replace(/^http:/i, 'https:')
 
   stage('cdn-fetch', 0.15, '探测 Apple CDN 下载方式…')
   let downloadMode = 'proxy'
   const ipaBytes = await runStage('cdn-fetch', () =>
-    fetchIpaToBytes(cdnUrl, ({ fraction, received, total, mode }) => {
+    fetchIpaToBytes(secureCdnUrl, ({ fraction, received, total, mode }) => {
       downloadMode = mode
       const modeLabel = mode === 'direct' ? '直连' : '代理'
       stage('cdn-fetch', 0.15 + fraction * 0.40, `${modeLabel}下载中 ${Math.round(received / 1024 / 1024)} / ${Math.round(total / 1024 / 1024)} MB`)

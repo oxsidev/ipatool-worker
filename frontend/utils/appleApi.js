@@ -321,7 +321,7 @@ export function downloadFailureMessage(result) {
   const message = collapseWhitespace(result?.customerMessage)
   if (message && !/^[-\d]+$/.test(message)) return message
   if (failureType) return 'Apple 没有返回下载地址，请稍后重试'
-  return 'Apple 没有返回下载地址，可能该账号还没有获取过这个应用'
+  return 'Apple 未返回可用的下载列表（songList）'
 }
 
 export class Store {
@@ -559,7 +559,10 @@ export class Store {
     const result = withLoginState(parseAppleResult(r))
     const hasDialog = result.dialog && typeof result.dialog === 'object'
       && Object.keys(result.dialog).length > 0
-    const blocked = failureCode(result) || result.needsMfa || hasDialog || failureText(result)
+    const nonzeroStatus = result.status != null && String(result.status) !== '0'
+    const blocked = failureCode(result) || result.needsMfa || hasDialog || failureText(result) || nonzeroStatus || r.status >= 400
+    if (r.status >= 400) result.httpStatus = r.status
+    if (nonzeroStatus && !result.customerMessage) result.customerMessage = `Apple 未确认获取许可（业务状态 ${result.status}）`
     result._state = blocked ? 'failure' : 'success'
     return result
   }
@@ -586,7 +589,8 @@ export class Store {
     this._observePod(r.headers, r.finalUrl || url)
     const result = withLoginState(parseAppleResult(r))
     if (!result.needsMfa && result.loginState === LOGIN_STATES.unknown) normalizeDownloadFailure(result)
-    const failureType = result?.failureType || ''
+    if (r.status >= 400) result.httpStatus = r.status
+    const failureType = failureCode(result) || result.httpStatus
     const songList = Array.isArray(result?.songList) ? result.songList : []
     result._state = failureType || result.needsMfa || songList.length === 0 ? 'failure' : 'success'
     if (result._state === 'failure' && !result.needsMfa) result.customerMessage = downloadFailureMessage(result)

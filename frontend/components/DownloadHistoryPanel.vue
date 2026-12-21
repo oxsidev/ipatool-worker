@@ -34,6 +34,7 @@
         <span>{{ item.accountRegion || '地区未识别' }}</span>
         <span>{{ formatTime(item.time) }}</span>
         <span>{{ resultLabel(item.result) }}</span>
+        <span v-if="item.reason">{{ STAGE_LABELS[item.stage] || '阶段未记录' }}：{{ item.reason }}</span>
       </li>
     </ul>
   </section>
@@ -41,6 +42,7 @@
 
 <script setup>
 import { computed } from 'vue'
+import { STAGE_LABELS } from '../utils/pipelineStages.js'
 import MobileButton from './MobileButton.vue'
 
 const props = defineProps({
