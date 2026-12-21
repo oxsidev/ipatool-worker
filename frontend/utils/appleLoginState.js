@@ -37,6 +37,7 @@ export const MFA_FAILURE_TYPES = new Set(['-1006', '-1007', '-22938', '-20101', 
 /** Dead-session codes: the stored token has to be replaced by a fresh login. */
 export const SESSION_FAILURE_TYPES = new Set(['2034', '2042'])
 
+const CONFIGURATOR_MESSAGE = /\bMZFinance\.BadLogin\.Configurator[_.]message\b/i
 const MFA_MESSAGE = /验证码|二次验证|双重认证|verification code|two.factor|two.step|2fa|mfa/i
 const CREDENTIAL_MESSAGE =
   /incorrect password|invalid (?:credentials|password)|check the account information|badlogin|密码错误|密码不正确|账号或密码/i
@@ -94,7 +95,10 @@ export function classifyAppleLoginState(result, { hasMfa = false } = {}) {
     || result.dialog?.verificationRequired === true) return LOGIN_STATES.mfaRequired
   if (code === '-5000') return LOGIN_STATES.credentialsError
   if (SESSION_FAILURE_TYPES.has(code)) return LOGIN_STATES.unknown
-  if (result.needsMfa || (!hasMfa && !code && /^MZFinance\.BadLogin\.Configurator[_.]message$/.test(String(result.customerMessage ?? result.dialog?.explanation ?? '').trim()))) {
+  // The marker can appear in a dialog or as the metrics code. A distinct
+  // failure code takes precedence, and a submitted code disables inference.
+  if (result.needsMfa || (!hasMfa && (!code || CONFIGURATOR_MESSAGE.test(code))
+    && CONFIGURATOR_MESSAGE.test(text))) {
     return LOGIN_STATES.mfaRequired
   }
   if (CREDENTIAL_MESSAGE.test(text)) return LOGIN_STATES.credentialsError

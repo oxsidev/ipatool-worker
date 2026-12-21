@@ -263,7 +263,8 @@ export async function runPipeline({
       stage('apple-auth', 0, 'Apple ID 登录中…')
       state = await submitLogin(state, options)
     }
-    if (state.step === LOGIN_STEPS.code) {
+    const needsCode = state.step === LOGIN_STEPS.code
+    if (needsCode) {
       if (challengeUsed || !onAuthRequired) {
         throw new PipelineError('authorize', '本次下载无法继续验证，请重新发起下载')
       }
@@ -279,7 +280,10 @@ export async function runPipeline({
       }
     }
     signal?.throwIfAborted()
-    if (state.step !== LOGIN_STEPS.done) throw new PipelineError('authorize', state.error)
+    if (state.step !== LOGIN_STEPS.done) {
+      const stepLabel = needsCode ? 'Apple 验证码步骤' : 'Apple 密码步骤'
+      throw new PipelineError('authorize', `${stepLabel}：${state.error}`)
+    }
     const { dsPersonId, passwordToken, region } = state.auth
     if (accountRegion && region && accountRegion !== region) {
       throw new PipelineError('authorize', 'Apple 账号地区与所选地区不一致，请检查账号地区')
