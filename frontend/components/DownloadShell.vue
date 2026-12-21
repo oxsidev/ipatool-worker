@@ -1,6 +1,6 @@
 <template>
   <div class="home-page page-shell">
-    <div class="home-page__fixed px-5">
+    <div class="home-page__fixed">
       <h1 class="home-page__title">
         首页
       </h1>
@@ -12,7 +12,7 @@
           :disabled="accountManager.accounts.value.length === 0"
           clearable
           size="large"
-          class="search-input search-input--fused-top"
+          class="search-input"
           @input="handleSearch"
           @keyup.enter="handleSearch"
         >
@@ -22,7 +22,6 @@
         </MobileInput>
         <AccountSelector
           v-model="selectedAccount"
-          class="account-picker-fused"
           :accounts="accountManager.accounts.value"
           :account-regions="accountRegionsMap"
           :default-email="defaultEmail"
@@ -42,7 +41,7 @@
     </div>
 
     <div class="home-page__results">
-      <div class="home-page__results-inner px-5">
+      <div class="home-page__results-inner">
         <RetryNote
           v-if="searchError"
           :message="searchError"
@@ -76,15 +75,17 @@
           v-if="searchResults.length > 0"
           class="search-results-list"
         >
-          <div
+          <button
             v-for="app in searchResults"
             :key="app.trackId"
             class="result-item"
+            type="button"
             @click="selectApp(app)"
           >
             <img
               :src="app.artworkUrl100 || app.artworkUrl60"
               class="result-item__icon"
+              alt=""
             >
             <div class="result-item__info">
               <h3 class="result-item__name">{{ app.trackName }}</h3>
@@ -97,7 +98,7 @@
                 <span class="result-item__tag result-item__tag--price">{{ getPriceLabel(app) }}</span>
               </div>
             </div>
-          </div>
+          </button>
         </div>
 
         <!-- 搜索中状态 -->
@@ -149,10 +150,6 @@
             v-if="selectedApp"
             class="download-sheet"
           >
-            <div
-              class="download-sheet__handle"
-              @click="clearSelectedApp"
-            />
             <div class="download-sheet__header">
               <img
                 v-if="selectedApp.artworkUrl100 || selectedApp.artworkUrl60"
@@ -1053,25 +1050,22 @@ async function startDownload() {
 
 .home-page__fixed {
   flex-shrink: 0;
-  padding-top: max(var(--space-5), env(safe-area-inset-top));
+  padding: clamp(14px, 3vh, 32px) var(--workspace-gutter);
   background: var(--color-bg);
 }
 
 .home-page__title {
-  margin: 0 0 var(--space-4);
+  margin: 0;
   color: var(--color-text);
-  font-size: var(--font-size-title);
+  font-size: clamp(24px, 3vw, 36px);
   font-weight: 700;
   line-height: 1.2;
 }
 
 .home-page__search-wrap {
-  margin-bottom: var(--space-3);
-}
-
-/* 搜索框融合样式 — 与自托管版一致 */
-.search-input--fused-top :deep(.mobile-input__wrapper) {
-  border-radius: 14px 14px 0 0;
+  display: grid;
+  gap: 8px;
+  margin-top: 16px;
 }
 
 .search-input :deep(.mobile-input__wrapper.is-focused) {
@@ -1096,10 +1090,6 @@ async function startDownload() {
   font-weight: 600;
 }
 
-.account-picker-fused {
-  margin-top: -1px;
-}
-
 .home-page__results {
   flex: 1;
   min-height: 0;
@@ -1114,8 +1104,7 @@ async function startDownload() {
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
-  padding-top: var(--space-2);
-  padding-bottom: 24px;
+  padding: 0 var(--workspace-gutter) 24px;
 }
 
 /* 搜索结果计数 */
@@ -1127,10 +1116,9 @@ async function startDownload() {
 
 /* 搜索结果列表 */
 .search-results-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding-bottom: 4px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 305px), 1fr));
+  gap: 12px;
 }
 
 /* 搜索结果卡片 */
@@ -1138,14 +1126,18 @@ async function startDownload() {
   display: flex;
   align-items: center;
   gap: 12px;
+  min-width: 0;
+  min-height: 100px;
   padding: 12px;
-  border-radius: 14px;
-  background: var(--color-surface-muted);
+  text-align: start;
+  border-radius: 16px;
+  background: var(--color-surface);
   border: 1px solid var(--color-border);
   cursor: pointer;
   transition: background 0.2s ease;
 }
 
+.result-item:hover,
 .result-item:active {
   background: var(--color-border-light);
 }
@@ -1161,7 +1153,6 @@ async function startDownload() {
 .result-item__info {
   min-width: 0;
   flex: 1;
-  min-width: 0;
 }
 
 .result-item__name {
@@ -1340,11 +1331,10 @@ async function startDownload() {
   position: fixed;
   inset: 0;
   z-index: 900;
-  /* fixed 元素忽略父级 padding，这里自己让出底部标签栏 */
-  padding-bottom: var(--shell-tabbar-offset, 0px);
+  padding: 16px;
   background: var(--overlay-sheet);
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   justify-content: center;
 }
 
@@ -1356,20 +1346,21 @@ async function startDownload() {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  border-radius: var(--radius-sheet) var(--radius-sheet) 0 0;
+  border-radius: var(--radius-sheet);
   background: var(--color-surface);
   box-shadow: var(--shadow-sheet);
 }
 
-.download-sheet__handle {
-  width: 36px;
-  /* 拖动条本身细，但可点区域够大 */
-  height: 4px;
-  margin: var(--space-3) auto var(--space-2);
-  border-radius: var(--radius-xs);
-  background: var(--color-border-divider);
-  cursor: pointer;
-  flex-shrink: 0;
+@media (max-width: 600px) {
+  .download-sheet-overlay {
+    padding: 0;
+    align-items: flex-end;
+  }
+
+  .download-sheet {
+    border-radius: var(--radius-sheet) var(--radius-sheet) 0 0;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
 }
 
 .download-sheet__header {
@@ -1489,7 +1480,8 @@ async function startDownload() {
   background: var(--color-surface);
   border-color: var(--color-surface-muted);
 }
-.dark .result-item:active {
+.dark .result-item:hover,
+.result-item:active {
   background: var(--color-surface-muted);
 }
 .dark .result-item__tag {

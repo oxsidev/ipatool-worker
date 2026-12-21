@@ -33,7 +33,10 @@
         <span>{{ item.version ? `v${item.version}` : '版本未知' }}</span>
         <span>{{ item.accountRegion || '地区未识别' }}</span>
         <span>{{ formatTime(item.time) }}</span>
-        <span>{{ resultLabel(item.result) }}</span>
+        <span class="history-panel__result">
+          <StatusDot :tone="item.result === 'success' ? 'success' : item.result === 'cancelled' ? 'neutral' : 'danger'" />
+          {{ resultLabel(item.result) }}
+        </span>
         <span v-if="item.reason">{{ STAGE_LABELS[item.stage] || '阶段未记录' }}：{{ item.reason }}</span>
       </li>
     </ul>
@@ -43,6 +46,7 @@
 <script setup>
 import { computed } from 'vue'
 import { STAGE_LABELS } from '../utils/pipelineStages.js'
+import StatusDot from './StatusDot.vue'
 import MobileButton from './MobileButton.vue'
 
 const props = defineProps({
@@ -95,7 +99,7 @@ function formatTime(value) {
   padding: var(--space-3);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-card);
-  background: var(--color-surface-muted);
+  background: var(--color-surface);
 }
 
 .history-panel__head {
@@ -128,13 +132,25 @@ function formatTime(value) {
   display: flex;
   flex-wrap: wrap;
   gap: 6px 10px;
+  align-items: center;
+  min-height: 48px;
   padding: 8px 0;
   border-top: 1px solid var(--color-border);
   color: var(--color-text-muted);
   font-size: var(--font-size-caption);
 }
 
+.history-panel__result {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
 .history-panel__name {
+  flex: 0 0 min(10rem, 45%);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--color-text);
   font-weight: 600;
 }

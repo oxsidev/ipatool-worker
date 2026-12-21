@@ -4,11 +4,14 @@
     <div
       v-if="visible"
       class="net-banner"
-      :class="[`net-banner--${state}`, { 'is-floating': floating }]"
+      :class="`net-banner--${state}`"
       role="status"
       aria-live="polite"
     >
-      <span class="net-banner__dot" aria-hidden="true" />
+      <span
+        class="net-banner__dot"
+        aria-hidden="true"
+      />
       <div class="net-banner__text">
         <span class="net-banner__title">{{ title }}</span>
         <span class="net-banner__detail">{{ detail }}</span>
@@ -26,7 +29,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed } from 'vue'
 import { OFFLINE, STATE_TEXT } from '../utils/connectivity.js'
 import { useConnectivity } from '../composables/useConnectivity.js'
 
@@ -35,22 +38,6 @@ const emit = defineEmits(['reconnected'])
 const { state, weak, checking, verify } = useConnectivity()
 
 const visible = computed(() => state.value !== 'online')
-// Desktop shows the bar floating under the tab row; mobile pins it full width
-// under the safe area, above the page title. Landscape phones are wider than
-// 768px but still run the mobile layout (Shell switches at 768), so decide by
-// the same rule: a real desktop pointer and a wide viewport.
-const isDesktop = () => typeof window !== 'undefined' && window.innerWidth >= 768 &&
-  (window.matchMedia?.('(pointer: fine)').matches ?? false)
-
-const floating = ref(isDesktop())
-
-const updateViewport = () => {
-  floating.value = isDesktop()
-}
-
-onMounted(() => window.addEventListener('resize', updateViewport))
-onUnmounted(() => window.removeEventListener('resize', updateViewport))
-
 const title = computed(() => {
   if (checking.value) return state.value === OFFLINE ? '正在重新连接' : '正在检查网络'
   return STATE_TEXT[state.value]?.title || ''
@@ -76,7 +63,7 @@ async function onAction() {
   display: flex;
   align-items: center;
   gap: var(--space-3, 12px);
-  padding: 10px var(--space-4, 16px);
+  padding: 4px clamp(12px, 3vw, 32px);
   border-bottom: 1px solid var(--color-warning-border, rgba(245, 158, 11, 0.3));
   background: var(--color-warning-bg, rgba(245, 158, 11, 0.1));
   color: var(--color-text, #0d0d0d);
@@ -88,14 +75,16 @@ async function onAction() {
   background: var(--color-danger-soft, rgba(239, 68, 68, 0.12));
 }
 
-.net-banner.is-floating {
-  border-radius: var(--radius-lg, 12px);
-  border: 1px solid var(--color-warning-border, rgba(245, 158, 11, 0.3));
-  margin: 8px var(--space-5, 20px) 0;
-}
+@media (min-width: 901px) {
+  .net-banner {
+    border-radius: var(--radius-lg);
+    border: 1px solid var(--color-warning-border);
+    margin: 8px 16px;
+  }
 
-.net-banner--offline.is-floating {
-  border-color: var(--color-danger-border, rgba(239, 68, 68, 0.3));
+  .net-banner--offline {
+    border-color: var(--color-danger-border);
+  }
 }
 
 .net-banner__dot {

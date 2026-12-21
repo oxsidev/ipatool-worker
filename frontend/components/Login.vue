@@ -1,8 +1,8 @@
 <template>
   <div class="login-shell flex items-center justify-center bg-surface-page dark:bg-surface-dark-page px-5 py-10">
-    <div class="w-full max-w-[420px]">
+    <div class="login-card">
       <!-- Brand Area -->
-      <div class="mb-8 flex flex-col items-center text-center">
+      <div class="mb-6 flex flex-col items-start">
         <div class="brand-icon">
           i
         </div>
@@ -10,7 +10,7 @@
           ipaTool
         </h1>
         <p class="text-[14px] text-txt-secondary dark:text-txt-dark-secondary">
-          IPA 下载 · 签名 · 管理
+          管理员登录
         </p>
       </div>
 
@@ -179,8 +179,17 @@ watch(online, (isOnline, wasOnline) => {
   align-items: safe center;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
-  padding-bottom: max(40px, var(--kb-inset-bottom, 0px));
+  padding-bottom: max(20px, env(safe-area-inset-bottom), var(--kb-inset-bottom, 0px));
   -webkit-tap-highlight-color: transparent;
+}
+
+.login-card {
+  width: min(100%, 400px);
+  padding: clamp(20px, 5vw, 36px);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 24px;
+  box-shadow: var(--shadow-annotation);
 }
 
 .login-auto-retry {

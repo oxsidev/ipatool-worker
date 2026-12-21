@@ -406,7 +406,16 @@ function runImport() {
 
 <style scoped>
 .backup { padding: var(--space-4); overflow-wrap: anywhere; }
-fieldset { border: 0; padding: 0; margin: 0; min-width: 0; display: grid; gap: var(--space-3); }
+fieldset {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+  margin: 0;
+  padding: var(--space-3);
+  background: var(--color-bg);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+}
 .actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 /* 勾选项固定在最右，长文件名不挤走勾选框 */
 .restore-row {
