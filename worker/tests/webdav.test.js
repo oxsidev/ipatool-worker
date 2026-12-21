@@ -63,17 +63,71 @@ describe('account backup format', () => {
     expect(() => parseBackup(JSON.stringify({ ...file, version: 2 }))).toThrow('不支持此备份版本')
   })
 
+  it.each([
+    ['..a+tag%/x@example.com', ' cn ', 'CN-a-tag-x.json'],
+    ['@example.com', '../../US', 'ZZ-account.json'],
+    ['...@example.com', undefined, 'ZZ-account.json'],
+    ['CON@example.com', 'hk', 'HK-CON.json'],
+  ])('sanitizes %s in region %s', (email, region, expected) => {
+    expect(accountFilename(email, region)).toBe(expected)
+  })
+
+  it('assigns collision suffixes and reuses an existing suffixed backup', async () => {
+    const other = { ...first, email: 'a@other.example' }
+    const files = new Map([['US-a-2.json', '{"unrelated":true}']])
+    const dav = {
+      ensureDirectory: vi.fn(),
+      list: async () => [...files.keys()],
+      get: async name => files.get(name),
+      put: vi.fn(async (name, file) => { files.set(name, JSON.stringify(file)) }),
+    }
+    const load = email => email === first.email ? first : other
+    const results = await backupAccounts([first.email, other.email], load, dav, master)
+    expect(results.map(result => result.name)).toEqual(['US-a.json', 'US-a-3.json'])
+    const original = files.get('US-a.json')
+    const previous = files.get('US-a-3.json')
+    files.delete('US-a-2.json')
+    expect(await backupAccounts([other.email], load, dav, master)).toMatchObject([
+      { ok: true, name: 'US-a-3.json' },
+    ])
+    expect(files.get('US-a.json')).toBe(original)
+    expect(files.get('US-a-3.json')).not.toBe(previous)
+    expect(files.size).toBe(2)
+  })
+
+  it.each([
+    [[], 'US-a-10.json'],
+    [['US-a.json', 'US-a-2.json'], 'US-a-12.json'],
+  ])('stops after ten rejected conditional creates with occupied names %j', async (names, lastName) => {
+    const put = vi.fn(async (_name, _file, { createOnly }) => {
+      expect(createOnly).toBe(true)
+      return false
+    })
+    const dav = {
+      ensureDirectory: vi.fn(),
+      list: async () => names,
+      get: async () => '{"unrelated":true}',
+      put,
+    }
+
+    expect(await backupAccounts([first.email], () => first, dav, master)).toEqual([
+      { email: first.email, ok: false, message: 'WebDAV 连续 10 次拒绝创建备份文件（HTTP 412）' },
+    ])
+    expect(put).toHaveBeenCalledTimes(10)
+    expect(put.mock.lastCall[0]).toBe(lastName)
+  })
+
   it('continues past missing passwords and failed writes', async () => {
     const put = vi.fn().mockRejectedValueOnce(new Error('PUT failed'))
     const missing = 'missing@example.com'
     const result = await backupAccounts([first.email, missing, second.email],
       async email => [first, second].find(account => account.email === email),
-      { ensureDirectory: vi.fn(), put }, master)
+      { ensureDirectory: vi.fn(), list: async () => [], put }, master)
     expect(result.map(item => item.ok)).toEqual([false, false, true])
     expect(result[1].message).toContain('缺少密码')
     expect(put).toHaveBeenCalledTimes(2)
-    expect(put.mock.calls[0][0]).toBe('acct-08168cd80dfd534ab0f10af10f1303fe00af2d43ab5c1432360d137f8197e17a.json')
-    expect(put.mock.calls[1][0]).toBe(await accountFilename(second.email))
+    expect(put.mock.calls[0][0]).toBe('US-a.json')
+    expect(put.mock.calls[1][0]).toBe(accountFilename(second.email, second.region))
   })
 })
 
@@ -130,7 +184,7 @@ it('backs up and selectively restores through a Folder-style DAV class 1 mock', 
   const directories = new Set(['/dav/', '/dav/ipatool/'])
   const files = new Map()
   const upstream = vi.fn(async (url, init) => {
-    expect([...init.headers.keys()].every(name => ['authorization', 'depth', 'content-type'].includes(name))).toBe(true)
+    expect([...init.headers.keys()].every(name => ['authorization', 'depth', 'content-type', 'if-none-match'].includes(name))).toBe(true)
     if (init.headers.get('authorization') !== auth) return new Response('private error', { status: 401 })
     const path = url.pathname
     if (init.method === 'MKCOL') {
@@ -153,6 +207,7 @@ it('backs up and selectively restores through a Folder-style DAV class 1 mock', 
     }
     if (init.method === 'PUT') {
       if (!directories.has(path.slice(0, path.lastIndexOf('/') + 1))) return new Response(null, { status: 409 })
+      if (files.has(path) && init.headers.get('if-none-match') === '*') return new Response(null, { status: 412 })
       files.set(path, new TextDecoder().decode(init.body))
       return new Response(null, { status: 201 })
     }
@@ -177,10 +232,20 @@ it('backs up and selectively restores through a Folder-style DAV class 1 mock', 
   expect(results.every(result => result.ok)).toBe(true)
   expect(files.size).toBe(2)
 
+  const folder = '/dav/ipatool/' + encodeURIComponent('账 户') + '/'
+  expect(await dav.put('US-a.json', {}, { createOnly: true })).toBe(false)
+  const legacy = 'acct-08168cd80dfd534ab0f10af10f1303fe00af2d43ab5c1432360d137f8197e17a.json'
+  files.set(folder + legacy, JSON.stringify(await encryptAccount(first, master)))
+  files.set(folder + 'US-unrelated.json', '{}')
+  files.set(folder + 'US-other.txt', files.get(folder + legacy))
+  files.set(folder + 'notes.json', files.get(folder + legacy))
+
   const records = await listBackups(dav)
-  expect(records.map(record => [record.file.email, record.file.region])).toEqual([[first.email, 'US'], [second.email, 'CN']])
+  expect(records.map(record => [record.file.email, record.file.region])).toEqual([[first.email, 'US'], [second.email, 'CN'], [first.email, 'US']])
+  const legacyPreview = await previewRestore(records, new Set([legacy]), master)
+  expect(legacyPreview).toEqual({ entries: [first], failures: [] })
   expect(records.every(record => Number.isFinite(Date.parse(record.file.updatedAt)))).toBe(true)
-  const selected = new Set([await accountFilename(second.email)])
+  const selected = new Set([accountFilename(second.email, second.region)])
   const wrong = await previewRestore(records, selected, 'wrong password')
   expect(wrong.entries).toEqual([])
   expect(wrong.failures.map(result => result.email)).toEqual([second.email])
