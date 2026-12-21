@@ -7,6 +7,19 @@
       >i</span>
       ipaTool
     </header>
+    <AccountSelector
+      class="shell-account"
+      :model-value="selectedAccount"
+      :accounts="accountManager.accounts.value"
+      :account-regions="accountRegionsMap"
+      :default-email="defaultEmail"
+      :default-feedback="defaultFeedback"
+      :selection-feedback="selectionFeedback"
+      :busy="busy"
+      @add-account="selectTab('settings')"
+      @select="selectAccount"
+      @set-default="setDefault"
+    />
     <nav
       class="shell-nav"
       aria-label="主导航"
@@ -50,6 +63,7 @@
               :is="currentTab"
               :key="activeTab"
               :logging-out="loggingOut"
+              v-bind="activeTab !== 'archive' ? { accountSelection } : {}"
               @logout="emit('logout')"
               @navigate-settings="selectTab('settings')"
               @navigate-to-appearance="subPage = 'appearance'"
@@ -63,6 +77,9 @@
 
 <script setup>
 import { defineAsyncComponent, ref, computed, onMounted, onUnmounted } from 'vue'
+import AccountSelector from './AccountSelector.vue'
+import { useAppleAccountManager } from '../composables/useAppleAccountManager.js'
+import { useAccountSelection } from '../composables/useAccountSelection.js'
 import SvgIcon from './SvgIcon.vue'
 import homeIcon from '../assets/icons/home.svg?raw'
 import bookmarkIcon from '../assets/icons/bookmark.svg?raw'
@@ -70,6 +87,12 @@ import settingsIcon from '../assets/icons/settings.svg?raw'
 
 defineProps({ loggingOut: Boolean })
 const emit = defineEmits(['logout'])
+const accountManager = useAppleAccountManager()
+const accountSelection = useAccountSelection(accountManager)
+const {
+  selectedAccount, accountRegionsMap, defaultEmail, defaultFeedback,
+  selectionFeedback, busy, selectAccount, setDefault,
+} = accountSelection
 
 const Download = defineAsyncComponent(() => import('./DownloadShell.vue'))
 const Archive = defineAsyncComponent(() => import('./ArchiveShell.vue'))
@@ -129,7 +152,7 @@ onUnmounted(() => {
 .shell {
   --workspace-gutter: clamp(20px, 4vw, 56px);
   display: grid;
-  grid-template: "brand main" auto "nav main" minmax(0, 1fr) "logout main" auto / 224px minmax(0, 1fr);
+  grid-template: "brand main" auto "account main" auto "nav main" minmax(0, 1fr) "logout main" auto / 224px minmax(0, 1fr);
   height: 100%;
   min-height: 0;
   background: var(--color-surface);
@@ -153,6 +176,11 @@ onUnmounted(() => {
   border-radius: 12px;
   color: white;
   background: var(--color-primary);
+}
+
+.shell-account {
+  grid-area: account;
+  margin: 0 12px 12px;
 }
 
 .shell-nav {
@@ -222,7 +250,7 @@ onUnmounted(() => {
 @media (max-width: 767px), (max-width: 900px) and (max-height: 500px) {
   .shell {
     --workspace-gutter: 16px;
-    grid-template: "brand logout" auto "main main" minmax(0, 1fr) "nav nav" auto / minmax(0, 1fr) auto;
+    grid-template: "brand logout" auto "account account" auto "main main" minmax(0, 1fr) "nav nav" auto / minmax(0, 1fr) auto;
   }
 
   .shell-brand {
@@ -235,6 +263,8 @@ onUnmounted(() => {
     height: 28px;
     border-radius: 9px;
   }
+
+  .shell-account { margin: 0 12px 6px; }
 
   .shell-logout {
     margin: 0 8px;

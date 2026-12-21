@@ -1,135 +1,74 @@
 <template>
   <div
     ref="root"
-    class="acct-sel"
-    :class="{ 'account-select-bar': accounts.length > 0 }"
-    @keydown.esc.stop="open = false"
+    class="account-selector"
+    @keydown.esc.stop="closePicker"
   >
-    <div
-      v-if="accounts.length === 0"
-      class="acct-alert"
+    <button
+      ref="trigger"
+      type="button"
+      class="account-trigger"
+      :aria-expanded="open"
+      @click="open = !open"
     >
-      <div class="acct-alert__icon">
-        <SvgIcon
-          class="acct-alert__svg"
-          :icon="alertTriangleIcon"
-        />
-      </div>
-      <div class="acct-alert__content">
-        <div class="acct-alert__title">
-          暂无已保存的 Apple 账号
-        </div>
-        <p class="acct-alert__desc">
-          请先在设置中添加 Apple ID，然后才能下载应用
-        </p>
-        <MobileButton
-          type="primary"
-          size="small"
-          plain
-          class="mt-2"
-          @click="$emit('add-account')"
-        >
-          前往设置添加
-        </MobileButton>
-      </div>
-    </div>
+      <span class="account-identity">
+        <span class="account-email" :title="modelValue">{{ modelValue || '暂无本地账号' }}</span>
+        <span v-if="modelValue" class="account-region">{{ regionText(modelValue) }}</span>
+      </span>
+      <SvgIcon class="account-icon" :icon="chevronDownIcon" />
+    </button>
 
-    <div
-      v-else
-      class="acct-menu-host"
-    >
-      <div
-        v-if="accounts.length === 1"
-        class="acct-chip"
+    <div v-if="open" class="account-menu" aria-label="本地账号">
+      <button
+        v-if="!accounts.length"
+        type="button"
+        class="account-pick"
+        @click="addAccount"
       >
-        <span class="acct-chip__dot" />
-        <span class="acct-chip__content">
-          <span class="acct-chip__email">{{ displayEmail }}</span>
-          <span class="acct-chip__region">{{ regionText(displayEmail) }}</span>
-          <span
-            v-if="displayEmail === defaultEmail"
-            class="acct-chip__badge"
-          >默认</span>
-        </span>
+        前往设置添加
+      </button>
+      <div v-for="email in accounts" :key="email" class="account-row">
         <button
           type="button"
-          class="acct-default"
-          :disabled="defaultBusy(accounts[0])"
-          @click="onSetDefault(accounts[0])"
+          class="account-pick"
+          :aria-pressed="email === modelValue"
+          :disabled="busy"
+          @click="pickAccount(email)"
         >
-          {{ defaultButtonText(accounts[0]) }}
+          <span class="account-identity">
+            <span class="account-email" :title="email">{{ email }}</span>
+            <span class="account-region">
+              {{ regionText(email) }}
+              <span v-if="email === defaultEmail" class="account-badge">默认</span>
+            </span>
+          </span>
         </button>
-      </div>
-      <button
-        v-else
-        type="button"
-        class="acct-chip acct-chip--clickable"
-        :aria-expanded="String(open)"
-        @click="onChipClick"
-      >
-        <span class="acct-chip__dot" />
-        <span class="acct-chip__content">
-          <span class="acct-chip__email">{{ displayEmail }}</span>
-          <span class="acct-chip__region">{{ regionText(displayEmail) }}</span>
-          <span
-            v-if="displayEmail === defaultEmail"
-            class="acct-chip__badge"
-          >默认</span>
-        </span>
-        <span class="acct-chip__arrow">
-          <SvgIcon
-            class="acct-chip__chevron"
-            :icon="chevronDownIcon"
-          />
-        </span>
-      </button>
-
-      <div
-        v-if="open && accounts.length > 1"
-        class="acct-menu"
-        role="listbox"
-        @click.stop
-      >
-        <div
-          v-for="email in accounts"
-          :key="email"
-          class="acct-menu__row"
-          role="option"
-          :aria-selected="email === selectedEmail"
+        <button
+          v-if="email !== defaultEmail || defaultFeedback.email === email"
+          type="button"
+          class="account-default"
+          :aria-label="`${defaultButtonText(email)} ${email}`"
+          :disabled="email === defaultEmail"
+          @click="$emit('set-default', email)"
         >
-          <button
-            type="button"
-            class="acct-menu__pick"
-            @click="pickAccount(email)"
-          >
-            <span class="acct-menu__email">{{ email }}</span>
-            <span class="acct-menu__region">{{ regionText(email) }}</span>
-          </button>
-          <button
-            type="button"
-            class="acct-default"
-            :disabled="defaultBusy(email)"
-            @click="onSetDefault(email)"
-          >
-            {{ defaultButtonText(email) }}
-          </button>
-          <SvgIcon
-            v-if="email === selectedEmail"
-            class="acct-menu__check"
-            :icon="checkIcon"
-          />
-        </div>
+          {{ defaultButtonText(email) }}
+        </button>
+        <SvgIcon
+          v-if="email === modelValue"
+          class="account-icon account-check"
+          :icon="checkIcon"
+        />
       </div>
+      <p v-if="busy" class="account-feedback">请等待当前操作完成</p>
     </div>
+    <p v-if="selectionFeedback" class="account-feedback" role="status">{{ selectionFeedback }}</p>
   </div>
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import MobileButton from './MobileButton.vue'
+import { onMounted, onUnmounted, ref } from 'vue'
 import SvgIcon from './SvgIcon.vue'
 import { formatRegionLabel } from '../utils/regionIdentity.js'
-import alertTriangleIcon from '../assets/icons/alert-triangle.svg?raw'
 import chevronDownIcon from '../assets/icons/chevron-down.svg?raw'
 import checkIcon from '../assets/icons/check.svg?raw'
 
@@ -138,66 +77,41 @@ const props = defineProps({
   modelValue: { type: String, default: '' },
   accountRegions: { type: Object, default: () => ({}) },
   defaultEmail: { type: String, default: '' },
-  defaultFeedback: { type: Object, default: () => ({ email: '', phase: 'idle', text: '' }) },
+  defaultFeedback: { type: Object, default: () => ({}) },
+  selectionFeedback: { type: String, default: '' },
+  busy: Boolean,
 })
 
-const emit = defineEmits(['update:modelValue', 'add-account', 'select', 'set-default'])
-
+const emit = defineEmits(['add-account', 'select', 'set-default'])
 const root = ref(null)
+const trigger = ref(null)
 const open = ref(false)
-const selectedEmail = ref(props.modelValue)
-
-const displayEmail = computed(() => selectedEmail.value || props.accounts[0] || '')
-
-watch(() => props.modelValue, (value) => {
-  selectedEmail.value = value || ''
-})
-
-watch(() => props.accounts, (accounts) => {
-  if (selectedEmail.value && !accounts.includes(selectedEmail.value)) {
-    selectedEmail.value = ''
-    open.value = false
-    emit('update:modelValue', '')
-  }
-})
 
 function regionText(email) {
-  if (!email) return '地区未识别'
-  return formatRegionLabel(props.accountRegions?.[email])
-}
-
-function defaultBusy(email) {
-  return props.defaultFeedback?.email === email && props.defaultFeedback?.phase === 'saving'
+  return formatRegionLabel(props.accountRegions[email])
 }
 
 function defaultButtonText(email) {
-  const feedback = props.defaultFeedback || {}
-  if (feedback.email === email && feedback.phase === 'saving') return '处理中'
-  if (feedback.email === email && feedback.phase === 'error') return '设置失败'
-  if (feedback.email === email && feedback.phase === 'success') return '已设为默认'
-  if (props.defaultEmail === email) return '已是默认'
+  if (props.defaultFeedback.email === email) {
+    if (props.defaultFeedback.phase === 'error') return '设置失败，重试'
+    if (props.defaultFeedback.phase === 'success') return '已设为默认'
+  }
   return '设为默认'
-}
-
-function onChipClick() {
-  if (props.accounts.length < 2) return
-  open.value = !open.value
 }
 
 function closePicker() {
   open.value = false
+  trigger.value?.focus()
 }
 
 function pickAccount(email) {
-  selectedEmail.value = email
-  open.value = false
-  emit('update:modelValue', email)
+  closePicker()
   emit('select', email)
 }
 
-function onSetDefault(email) {
-  if (!email || defaultBusy(email)) return
-  emit('set-default', email)
+function addAccount() {
+  closePicker()
+  emit('add-account')
 }
 
 function onDocumentClick(event) {
@@ -209,193 +123,96 @@ onUnmounted(() => document.removeEventListener('click', onDocumentClick))
 </script>
 
 <style scoped>
-.acct-sel {
+.account-selector {
   position: relative;
-  width: 100%;
-}
-
-.account-select-bar {
-  border-radius: var(--radius-card);
-  padding: 10px 12px;
-  background: var(--color-bg-surface, var(--color-surface));
-  border: 1px solid var(--color-border);
-}
-
-.acct-alert {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--space-3, 12px);
-  padding: var(--space-3, 12px) var(--space-3-5, 14px);
-  background: var(--color-warning-bg);
-  border: 1px solid var(--color-warning-border);
-  border-radius: var(--radius-card);
-}
-
-.acct-alert__icon { flex-shrink: 0; margin-top: 2px; }
-.acct-alert__svg { width: 20px; height: 20px; color: var(--color-warning); }
-.acct-alert__title { font-size: var(--font-size-body, 14px); font-weight: 600; color: var(--color-text); }
-.acct-alert__desc { font-size: var(--font-size-caption, 12px); color: var(--color-text-muted); margin: var(--space-1, 4px) 0 0; }
-
-.acct-menu-host { position: relative; }
-
-.acct-chip {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  /* 触控目标 ≥ 44px */
-  min-height: var(--size-control-md, 44px);
-  padding: 5px 10px;
-  border-radius: var(--radius-control);
-  background: var(--color-surface-muted);
-  border: none;
   min-width: 0;
-  text-align: left;
-  cursor: default;
-  -webkit-tap-highlight-color: transparent;
-  color: inherit;
-}
-
-.acct-chip--clickable { cursor: pointer; }
-.acct-chip--clickable:hover { box-shadow: 0 0 0 1px var(--color-border); }
-
-.acct-chip__dot {
-  flex-shrink: 0;
-  width: 6px;
-  height: 6px;
-  border-radius: var(--radius-full);
-  background: var(--color-success);
-}
-
-.acct-chip__content {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  flex: 1;
-  overflow: hidden;
-}
-
-.acct-chip__email {
-  font-size: var(--font-size-caption);
-  font-weight: 500;
-  color: var(--color-text);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.acct-chip__region,
-.acct-menu__region {
-  font-size: var(--font-size-caption);
-  color: var(--color-text-muted);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.acct-chip__badge {
-  flex-shrink: 0;
-  padding: 0 6px;
-  border-radius: var(--radius-full);
-  background: var(--color-primary-soft);
-  color: var(--color-primary);
-  font-size: var(--font-size-caption);
-  line-height: 18px;
-}
-
-.acct-chip__arrow {
-  display: flex;
-  flex-shrink: 0;
-  color: var(--color-text-muted);
-}
-/* 展开时箭头转向，提示「向下展开」 */
-.acct-chip__arrow {
-  transition: transform 0.2s ease;
-}
-.acct-chip__arrow.is-open {
-  transform: rotate(180deg);
-}
-
-.acct-chip__chevron { width: 16px; height: 16px; }
-
-.acct-menu {
-  position: absolute;
-  top: calc(100% + 4px);
-  left: 0;
-  right: 0;
   z-index: 30;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 6px;
-  background: var(--color-surface);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-card);
-  box-shadow: var(--shadow-elevated-hover);
-  max-height: min(60vh, 420px);
-  overflow-y: auto;
-  overscroll-behavior: contain;
 }
 
-.acct-menu__row {
+.account-trigger,
+.account-pick,
+.account-default {
+  min-height: 44px;
+  min-width: 44px;
+  border-radius: var(--radius-control);
+  text-align: start;
+}
+
+.account-trigger {
   display: flex;
   align-items: center;
-  /* 触控目标 ≥ 44px */
-  min-height: var(--size-control-md, 44px);
+  justify-content: space-between;
   gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  background: var(--color-bg);
+}
+
+.account-trigger[aria-expanded="true"] .account-icon { transform: rotate(180deg); }
+
+.account-identity {
+  display: grid;
   min-width: 0;
 }
 
-.acct-menu__pick {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  justify-content: center;
-  gap: 2px;
-  flex: 1;
-  min-width: 0;
-  /* 触控目标 ≥ 44px（含上下 8px 内距） */
-  min-height: var(--size-control-md, 44px);
-  padding: 8px;
-  border: 0;
-  border-radius: var(--radius-control);
-  background: transparent;
-  color: var(--color-text);
-  text-align: left;
-  cursor: pointer;
-}
-
-.acct-menu__pick:hover { background: var(--color-surface-muted); }
-
-.acct-menu__email {
-  max-width: 100%;
+.account-email {
   overflow: hidden;
-  font-size: var(--font-size-label);
+  font-size: 13px;
   font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.acct-menu__check {
-  width: 16px;
-  height: 16px;
-  flex-shrink: 0;
-  color: var(--color-success);
-}
-
-.acct-default {
-  flex-shrink: 0;
-  padding: 4px 8px;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-control);
-  background: var(--color-surface);
-  color: var(--color-text);
-  font-size: var(--font-size-caption);
-  cursor: pointer;
-}
-
-.acct-default:disabled {
-  cursor: default;
+.account-region,
+.account-feedback {
+  font-size: 12px;
   color: var(--color-text-muted);
 }
+
+.account-icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.account-menu {
+  position: absolute;
+  inset-block-start: calc(100% + 4px);
+  inset-inline-start: 0;
+  width: min(320px, calc(100vw - 24px));
+  max-height: min(55vh, 360px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 6px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-elevated-hover);
+}
+
+.account-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.account-pick {
+  flex: 1;
+  padding: 6px 8px;
+}
+
+.account-default {
+  padding: 4px 8px;
+  font-size: 12px;
+  color: var(--color-primary);
+}
+
+.account-trigger:hover,
+.account-pick:hover,
+.account-default:hover { background: var(--color-primary-soft); }
+
+button:disabled { opacity: .65; cursor: default; }
+.account-check { color: var(--color-success); }
+.account-badge { margin-inline-start: 4px; color: var(--color-primary); }
+.account-feedback { margin: 4px 0; }
 </style>

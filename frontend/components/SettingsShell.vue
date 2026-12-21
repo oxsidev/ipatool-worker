@@ -96,7 +96,7 @@
               <button
                 type="button"
                 class="sr-btn sr-btn--default"
-                :disabled="defaultFeedback.email === email && defaultFeedback.phase === 'saving'"
+                :disabled="defaultEmail === email"
                 @click.stop="onSetDefault(email)"
               >
                 {{ defaultButtonText(email) }}
@@ -357,14 +357,10 @@ import {
 import { Confirm } from './MobileConfirm.vue'
 import { Toast } from './MobileToast.vue'
 import { identifyStoreRegion, formatRegionLabel } from '../utils/regionIdentity.js'
-import {
-  forgetDefaultAccount,
-  readDefaultAccount,
-  writeDefaultAccount,
-} from '../utils/accountSelection.js'
+import { forgetDefaultAccount } from '../utils/accountSelection.js'
 import { useDark } from '../composables/useDark'
 
-defineProps({ loggingOut: Boolean })
+const props = defineProps({ loggingOut: Boolean, accountSelection: { type: Object, required: true } })
 const emit = defineEmits(['logout', 'navigate-to-appearance'])
 const appStore = useAppStore()
 const { darkModeLabel } = useDark()
@@ -383,8 +379,7 @@ const showAddForm = ref(Boolean(savedDraft.email))
 const { online } = useConnectivity()
 const offline = computed(() => !online.value)
 const accountRegions = ref({})
-const defaultEmail = ref('')
-const defaultFeedback = ref({ email: '', phase: 'idle', text: '' })
+const { defaultEmail, defaultFeedback, setDefault: onSetDefault } = props.accountSelection
 const deletingEmail = ref('')
 const addForm = reactive({
   email: savedDraft.email,
@@ -411,7 +406,6 @@ function regionText(email) {
 
 function defaultButtonText(email) {
   const feedback = defaultFeedback.value
-  if (feedback.email === email && feedback.phase === 'saving') return '处理中'
   if (feedback.email === email && feedback.phase === 'error') return '设置失败'
   if (feedback.email === email && feedback.phase === 'success') return '已设为默认'
   if (defaultEmail.value === email) return '已是默认'
@@ -424,7 +418,6 @@ async function refreshAccounts() {
   } catch {
     appleEmails.value = []
   }
-  defaultEmail.value = readDefaultAccount(localStorage)
   const regions = {}
   for (const email of appleEmails.value) {
     try {
@@ -435,16 +428,6 @@ async function refreshAccounts() {
     }
   }
   accountRegions.value = regions
-}
-
-function onSetDefault(email) {
-  defaultFeedback.value = { email, phase: 'saving', text: '处理中' }
-  try {
-    defaultEmail.value = writeDefaultAccount(email, appleEmails.value, localStorage)
-    defaultFeedback.value = { email, phase: 'success', text: '已设为默认' }
-  } catch {
-    defaultFeedback.value = { email, phase: 'error', text: '设置失败' }
-  }
 }
 
 async function refreshRestoredAccounts() {
