@@ -21,13 +21,18 @@ test('saveAppleAccount rejects instead of hanging when the write fails', async (
   }
 
   function transaction(name) {
-    const entries = stores[name]
+    const names = Array.isArray(name) ? name : [name]
     const tx = {
       oncomplete: () => {},
       onabort: () => {},
-      objectStore: () => ({
+      objectStore: (storeName = names[0]) => ({
         get(key) {
-          const request = { result: entries.get(key) }
+          const request = { result: stores[storeName].get(key) }
+          queueMicrotask(() => request.onsuccess())
+          return request
+        },
+        getAll() {
+          const request = { result: [...stores[storeName].values()] }
           queueMicrotask(() => request.onsuccess())
           return request
         },
@@ -49,7 +54,10 @@ test('saveAppleAccount rejects instead of hanging when the write fails', async (
   }
 
   try {
+    // The legacy-key migration write fails with the same quota error; init
+    // must fall back to the old key instead of hanging or losing the meta.
     await ensureInitialized()
+    assert.ok(stores.meta.get('master').exportedKey)
     for (const failure of ['request', 'abort']) {
       failMode = failure
       await assert.rejects(

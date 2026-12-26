@@ -3,13 +3,21 @@
 // Schema:
 //   db: ipatool-creds, version 2
 //     stores:
-//       - meta:    { id: 'master', salt: Uint8Array, verifier: Uint8Array,
-//                    exportedKey: Uint8Array }  // raw AES key bytes (v2)
-//       - apple:   { email, ciphertext: Uint8Array, iv: Uint8Array }
-//       - sessions:{ assetId, ... opaque blobs ... }
+//       - meta:    { id: 'master', keyVersion: 3, salt: Uint8Array,
+//                    verifierIv/verifierCt: Uint8Array,
+//                    cryptoKey: CryptoKey }  // non-extractable (v3)
+//       - apple:   { email, ct: Uint8Array, iv: Uint8Array }
 //
-// v2 change: the AES-GCM key is auto-generated and its raw bytes are stored in
-// IndexedDB so the user never needs to know a PIN.
+// The user never needs to know a PIN. v2 stored the raw AES key bytes
+// (exportedKey) in the same database as the ciphertext, so anyone who could
+// read the IndexedDB contents could decrypt every saved Apple credential
+// offline. v3 stores a non-extractable CryptoKey object instead: the key
+// material cannot be read back out of IndexedDB, only used through Web
+// Crypto by this origin. A legacy v2 record is migrated on first load by
+// rotating to a fresh non-extractable key and re-encrypting every record in
+// one transaction; until that transaction commits the legacy record is left
+// untouched, so a failed migration simply retries on the next load with the
+// saved credentials still readable.
 
 const DB_NAME = 'ipatool-creds'
 const DB_VERSION = 2
@@ -35,7 +43,8 @@ function openDb() {
       if (!db.objectStoreNames.contains(STORE_APPLE)) {
         db.createObjectStore(STORE_APPLE, { keyPath: 'email' })
       }
-      // v1→v2: no structural change, we just add exportedKey to existing meta
+      // Record-shape changes (v2 exportedKey → v3 cryptoKey) need no schema
+      // bump; keeping version 2 also lets an older build still open the DB.
     }
     const fail = (error) => {
       clearTimeout(timer)
@@ -102,14 +111,16 @@ async function putMeta(meta) {
 async function generateAesKey() {
   return crypto.subtle.generateKey(
     { name: 'AES-GCM', length: 256 },
-    true, // extractable so we can export
+    false, // non-extractable: key material can never be read back out
     ['encrypt', 'decrypt']
   )
 }
 
-async function exportKey(key) {
-  const raw = await crypto.subtle.exportKey('raw', key)
-  return new Uint8Array(raw)
+function isUsableCryptoKey(key) {
+  return !!key && typeof key === 'object'
+    && key.algorithm?.name === 'AES-GCM'
+    && Array.isArray(key.usages)
+    && key.usages.includes('encrypt') && key.usages.includes('decrypt')
 }
 
 async function importKey(rawBytes) {
@@ -159,9 +170,129 @@ export async function ensureInitialized() {
   return initialization
 }
 
+async function getAllAppleRecords() {
+  const db = await openDb()
+  return new Promise((resolve, reject) => {
+    const req = txStore(db, STORE_APPLE, 'readonly').getAll()
+    req.onsuccess = () => resolve(req.result || [])
+    req.onerror = () => reject(req.error)
+  })
+}
+
+// Atomically swap the legacy meta + records for the rotated ones, but only
+// if nothing changed since the snapshot was read (another tab may have
+// migrated, saved, or deleted in between). Resolves false on a concurrent
+// change, leaving the stored data exactly as it was.
+async function commitKeyMigration(snapshotMeta, snapshotRecords, newMeta, newRecords) {
+  const db = await openDb()
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction([STORE_META, STORE_APPLE], 'readwrite')
+    let changed = false
+    let failure
+    const metaRequest = tx.objectStore(STORE_META).get('master')
+    const appleRequest = tx.objectStore(STORE_APPLE).getAll()
+    let pending = 2
+    const checkAndWrite = () => {
+      if (--pending) return
+      const currentMeta = metaRequest.result
+      const currentRecords = appleRequest.result || []
+      const sameMeta = snapshotMeta.exportedKey
+        ? sameBytes(snapshotMeta.exportedKey, currentMeta?.exportedKey)
+        : isUsableCryptoKey(currentMeta?.cryptoKey) && !currentMeta?.exportedKey
+      const byEmail = new Map(currentRecords.map(record => [record.email, record]))
+      const sameRecords = currentRecords.length === snapshotRecords.length
+        && snapshotRecords.every(record => sameRecord(record, byEmail.get(record.email)))
+      if (!sameMeta || !sameRecords) {
+        changed = true
+        tx.abort()
+        return
+      }
+      for (const request of [
+        tx.objectStore(STORE_META).put({ id: 'master', ...newMeta }),
+        ...newRecords.map(record => tx.objectStore(STORE_APPLE).put(record)),
+      ]) {
+        // Reject on the request error itself: a quota failure may never
+        // abort the transaction, and the caller must not hang. Without
+        // preventDefault the transaction still aborts, so nothing commits.
+        request.onerror = (event) => {
+          failure = event.target?.error || new Error('本地凭据密钥迁移失败')
+          reject(failure)
+        }
+      }
+    }
+    metaRequest.onsuccess = checkAndWrite
+    appleRequest.onsuccess = checkAndWrite
+    metaRequest.onerror = (event) => { failure = event.target?.error; reject(failure) }
+    appleRequest.onerror = (event) => { failure = event.target?.error; reject(failure) }
+    tx.oncomplete = () => (failure ? reject(failure) : resolve(true))
+    tx.onabort = () => (changed ? resolve(false) : reject(failure || tx.error || new Error('本地凭据密钥迁移失败')))
+  })
+}
+
+// v2 → v3: rotate the raw-bytes key to a fresh non-extractable CryptoKey and
+// re-encrypt every saved credential under it, so a previously copied
+// exportedKey becomes useless. Any failure before the atomic commit keeps
+// the legacy meta untouched and this session running on the old key; the
+// migration retries on the next load. Saved credentials are never dropped:
+// a record that does not decrypt under the old key aborts the migration
+// instead of being carried over undecryptable under the new one.
+async function migrateLegacyKey(meta) {
+  const oldKey = meta.exportedKey ? await importKey(meta.exportedKey) : meta.cryptoKey
+  try {
+    const records = await getAllAppleRecords()
+    if (meta.verifierCt && meta.verifierIv) {
+      const verifier = await decryptBytes(oldKey, meta.verifierCt, meta.verifierIv)
+      if (new TextDecoder().decode(verifier) !== VERIFIER_TEXT) {
+        throw new Error('本地凭据校验失败')
+      }
+    }
+    const plaintexts = []
+    for (const record of records) {
+      plaintexts.push(await decryptBytes(oldKey, record.ct, record.iv))
+    }
+    const newKey = await generateAesKey()
+    const newRecords = []
+    for (const [index, record] of records.entries()) {
+      const { iv, ct } = await encryptBytes(newKey, plaintexts[index])
+      // Verify the round-trip in memory before anything is written.
+      if (!sameBytes(plaintexts[index], await decryptBytes(newKey, ct, iv))) {
+        throw new Error('本地凭据重加密校验失败')
+      }
+      newRecords.push({ email: record.email, iv, ct })
+    }
+    const salt = crypto.getRandomValues(new Uint8Array(16))
+    const verifier = await encryptBytes(newKey, new TextEncoder().encode(VERIFIER_TEXT))
+    const committed = await commitKeyMigration(meta, records, {
+      keyVersion: 3, salt, verifierIv: verifier.iv, verifierCt: verifier.ct, cryptoKey: newKey,
+    }, newRecords)
+    if (committed) {
+      _key = newKey
+      return
+    }
+    // Another tab changed the store first; adopt its key if it migrated.
+    const fresh = await getMeta()
+    if (isUsableCryptoKey(fresh?.cryptoKey) && fresh.cryptoKey.extractable === false && !fresh.exportedKey) {
+      _key = fresh.cryptoKey
+      return
+    }
+    console.warn('[ipatool] 本地凭据密钥迁移因并发变更延后，下次打开重试')
+    _key = oldKey
+  } catch (error) {
+    console.warn('[ipatool] 本地凭据密钥迁移未完成，保留旧密钥下次重试', error)
+    _key = oldKey
+  }
+}
+
 async function restoreKey(meta) {
-  if (!meta?.exportedKey) throw new Error('无法读取本地凭据密钥')
-  _key = await importKey(meta.exportedKey)
+  if (isUsableCryptoKey(meta?.cryptoKey) && meta.cryptoKey.extractable === false && !meta.exportedKey) {
+    _key = meta.cryptoKey
+    return
+  }
+  if (meta?.exportedKey || isUsableCryptoKey(meta?.cryptoKey)) {
+    await migrateLegacyKey(meta)
+    return
+  }
+  throw new Error('无法读取本地凭据密钥')
 }
 
 async function initializeKey() {
@@ -177,12 +308,11 @@ async function initializeKey() {
     return true
   }
   const key = await generateAesKey()
-  const rawKey = await exportKey(key)
   const salt = crypto.getRandomValues(new Uint8Array(16))
   const verifier = await encryptBytes(key, new TextEncoder().encode(VERIFIER_TEXT))
 
   try {
-    await putMeta({ salt, verifierIv: verifier.iv, verifierCt: verifier.ct, exportedKey: rawKey })
+    await putMeta({ keyVersion: 3, salt, verifierIv: verifier.iv, verifierCt: verifier.ct, cryptoKey: key })
     _key = key
   } catch (error) {
     if (error?.name !== 'ConstraintError') throw error
