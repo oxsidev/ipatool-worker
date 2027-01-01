@@ -66,7 +66,7 @@
 
       <div class="mt-6 text-center">
         <p class="text-[12px] text-txt-tertiary dark:text-txt-dark-tertiary">
-          v{{ appVersion }}
+          {{ appVersion }}
         </p>
       </div>
     </div>

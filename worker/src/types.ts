@@ -11,8 +11,10 @@ export interface Env {
   SESSION_TTL_SECONDS: string
   /** Optional override for the UA used in the Apple SAP setup handshake. */
   SAP_USER_AGENT?: string
-  /** Reported by /healthz only; never includes build or binding details. */
+  /** Date release version injected at deploy; reported by /healthz only. */
   APP_VERSION?: string
+  APP_COMMIT?: string
+  APP_DEPLOYED_AT?: string
   /** TTL of minted /i/ /m/ /d/ links, clamped to 7 days. */
   INSTALL_LINK_TTL_SECONDS?: string
   /** Set to 'off' to refuse legacy unsigned links once they have aged out. */

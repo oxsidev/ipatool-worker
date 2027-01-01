@@ -101,12 +101,23 @@ describe('security headers', () => {
 
 describe('health check', () => {
   it('reports only liveness and version', async () => {
-    const resp = handleHealthz(new Request('https://w/healthz'), env({ APP_VERSION: '2.4.2' }))
+    const resp = handleHealthz(
+      new Request('https://w/healthz'),
+      env({ APP_VERSION: '27.01.02.1', APP_COMMIT: 'abc123', APP_DEPLOYED_AT: '2027-01-02T00:00:00.000Z' })
+    )
     expect(resp.status).toBe(200)
     expect(resp.headers.get('cache-control')).toBe('no-store')
     const body = (await resp.json()) as Record<string, unknown>
-    expect(body).toEqual({ status: 'ok', version: '2.4.2' })
-    expect(Object.keys(body).sort()).toEqual(['status', 'version'])
+    expect(body).toEqual({
+      status: 'ok',
+      version: '27.01.02.1',
+      commit: 'abc123',
+      deployedAt: '2027-01-02T00:00:00.000Z',
+      upstreamVersion: '2.4.2',
+    })
+    expect(Object.keys(body).sort()).toEqual(
+      ['commit', 'deployedAt', 'status', 'upstreamVersion', 'version']
+    )
   })
 
   it('never leaks bindings, ids, credentials or configuration', async () => {
@@ -135,15 +146,21 @@ describe('health check', () => {
   })
 
   it('is reachable without a session through the router and stays minimal', async () => {
-    const resp = await worker.fetch(new Request('https://w/healthz'), env({ APP_VERSION: '9.9.9' }), ctx)
+    const resp = await worker.fetch(new Request('https://w/healthz'), env({ APP_VERSION: '27.01.02.1' }), ctx)
     expect(resp.status).toBe(200)
-    expect(await resp.json()).toEqual({ status: 'ok', version: '9.9.9' })
+    expect(await resp.json()).toMatchObject({ status: 'ok', version: '27.01.02.1' })
     expect(resp.headers.get('x-content-type-options')).toBe('nosniff')
     expect(resp.headers.get('x-frame-options')).toBe('DENY')
   })
 
   it('returns the documented shape for the payload helper', () => {
-    expect(healthPayload('1.0.0')).toEqual({ status: 'ok', version: '1.0.0' })
+    expect(healthPayload(env())).toEqual({
+      status: 'ok',
+      version: 'dev',
+      commit: 'dev',
+      deployedAt: 'dev',
+      upstreamVersion: '2.4.2',
+    })
   })
 })
 

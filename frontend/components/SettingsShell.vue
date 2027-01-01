@@ -322,7 +322,20 @@
               </div>
             </div>
             <div class="sr-right">
-              <span>v{{ appVersion }}</span>
+              <span>{{ appVersion }}</span>
+            </div>
+          </div>
+          <div class="settings-row">
+            <div class="sr-left">
+              <div class="sr-icon sr-icon--neutral">
+                🧬
+              </div>
+              <div class="sr-label">
+                上游基线
+              </div>
+            </div>
+            <div class="sr-right">
+              <span>基于上游 v{{ upstreamVersion }}</span>
             </div>
           </div>
           <div class="settings-row">
@@ -348,7 +361,7 @@
 import AppleLoginRetry from './AppleLoginRetry.vue'
 import AppleCodeStep from './AppleCodeStep.vue'
 import { useAppleLoginRetry } from '../composables/useAppleLoginRetry.js'
-/* global __APP_VERSION__ */
+/* global __APP_VERSION__, __APP_UPSTREAM_VERSION__ */
 import { computed, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
 import { useAppStore } from '@/stores/app'
 import { useAppleAccountManager } from '../composables/useAppleAccountManager.js'
@@ -392,6 +405,7 @@ const { retry, start: startLogin, cancel: abortLogin } = useAppleLoginRetry()
 const accountManager = useAppleAccountManager()
 const accountReadError = ref('')
 const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'dev'
+const upstreamVersion = typeof __APP_UPSTREAM_VERSION__ !== 'undefined' ? __APP_UPSTREAM_VERSION__ : 'dev'
 
 const encryptionReady = ref(false)
 const encryptionError = ref('')

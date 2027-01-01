@@ -10,6 +10,8 @@
     "build:all": "npm run build:wasm && npm run build",
     "preview": "vite preview --config frontend/vite.config.js",
     "deploy": "bash scripts/deploy.sh",
+    "release:version": "node scripts/release-version.mjs --json",
+    "deploy:release": "node scripts/deploy-release.mjs",
     "worker:dev": "wrangler dev",
     "worker:test": "cd worker && npm test",
     "worker:typecheck": "cd worker && npm run typecheck",
