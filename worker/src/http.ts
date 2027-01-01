@@ -104,21 +104,36 @@ export const ASSET_CACHE_CONTROL = 'private, max-age=300'
 export interface HealthBody {
   status: 'ok'
   version: string
+  commit: string
+  deployedAt: string
+  upstreamVersion: string
 }
 
+/** Upstream baseline; keep in sync with package.json "version". */
+export const UPSTREAM_VERSION = '2.4.2'
+
 /**
- * Liveness only. No binding names, no KV/R2 identifiers, no counts, no config.
- * Publicly reachable (uptime probes have no session) so the body is fixed.
+ * Liveness plus release identity only. No binding names, no KV/R2
+ * identifiers, no counts, no config. Publicly reachable (uptime probes
+ * have no session) so the body is fixed. Version is the date release
+ * version (YY.MM.DD.x, no v prefix) injected at deploy; undeployed
+ * dev/preview builds report the dev placeholder.
  */
-export function healthPayload(version: string): HealthBody {
-  return { status: 'ok', version }
+export function healthPayload(env: Env): HealthBody {
+  return {
+    status: 'ok',
+    version: env.APP_VERSION || 'dev',
+    commit: env.APP_COMMIT || 'dev',
+    deployedAt: env.APP_DEPLOYED_AT || 'dev',
+    upstreamVersion: UPSTREAM_VERSION,
+  }
 }
 
 export function handleHealthz(request: Request, env: Env): Response {
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     return methodNotAllowed('GET, HEAD')
   }
-  const body = JSON.stringify(healthPayload(env.APP_VERSION || '0.1.0'))
+  const body = JSON.stringify(healthPayload(env))
   return new Response(request.method === 'HEAD' ? null : body, {
     status: 200,
     headers: {

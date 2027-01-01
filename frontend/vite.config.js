@@ -67,7 +67,11 @@ export default defineConfig({
     }
   },
   define: {
-    __APP_VERSION__: JSON.stringify(pkg.version),
+    // Date release version injected by scripts/deploy-release.mjs;
+    // local dev/preview builds show the dev placeholder and claim no number.
+    __APP_VERSION__: JSON.stringify(process.env.APP_VERSION || 'dev'),
+    // Upstream baseline stays package.json version (never a date string).
+    __APP_UPSTREAM_VERSION__: JSON.stringify(pkg.version),
     __APP_BUILD_ID__: JSON.stringify(buildId)
   }
 })

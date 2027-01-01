@@ -57,7 +57,9 @@ crons = ["0 20 * * *"]
 USERNAME = "owner"
 APPLE_HOST_ALLOWLIST = "*.itunes.apple.com,*.apple.com,*.apple-cloudkit.com,*.phobos.apple.com,init-p01st.push.apple.com"
 SESSION_TTL_SECONDS = "2592000"
-APP_VERSION = "0.1.0"
+# Date release version is injected at deploy (scripts/deploy-release.mjs);
+# this placeholder only covers local dev/preview.
+APP_VERSION = "dev"
 # Public /i/ /m/ /d/ capability links: lifetime and legacy acceptance.
 # INSTALL_LINK_TTL_SECONDS is clamped to 7 days. INSTALL_LEGACY_LINKS="off"
 # refuses unsigned legacy links once previously distributed ones have aged out.
