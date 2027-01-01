@@ -32,7 +32,12 @@ export function nextVersion(tags, prefix) {
 }
 
 function git(args) {
-  return execFileSync('git', args, { encoding: 'utf8' }).trim();
+  // On the deploy boxes the GitHub SSH key is not the default identity.
+  const env = { ...process.env };
+  if (!env.GIT_SSH_COMMAND) {
+    env.GIT_SSH_COMMAND = 'ssh -i ~/.ssh/subpanel-deploy -o IdentitiesOnly=yes';
+  }
+  return execFileSync('git', args, { encoding: 'utf8', env }).trim();
 }
 
 export function computeRelease({ fetch = true, now = new Date() } = {}) {
